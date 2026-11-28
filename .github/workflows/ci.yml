@@ -40,9 +40,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build victory.exe
         run: cargo build --release --locked -p victory
-      - name: Upload Windows executable
+      - name: Stage Windows runtime and launchers
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item -LiteralPath @(
+            'target/release/victory.exe'
+            'Play-VIctory.cmd'
+            'Play-VIctory-4GB.cmd'
+          ) -Destination $package
+          $d3d12 = Join-Path $package 'D3D12'
+          & ./scripts/get-agility-sdk.ps1 -To $d3d12
+          if (-not (Test-Path -LiteralPath (Join-Path $d3d12 'D3D12Core.dll') -PathType Leaf)) {
+            throw 'The Windows package is missing D3D12/D3D12Core.dll.'
+          }
+          & (Join-Path $package 'victory.exe') --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "victory.exe --help failed with exit code $LASTEXITCODE."
+          }
+      - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: VIctory-Hydra-Windows-x64
-          path: target/release/victory.exe
+          path: dist/
           if-no-files-found: error
