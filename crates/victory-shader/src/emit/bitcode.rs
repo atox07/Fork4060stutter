@@ -5,10 +5,11 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub mod census;
 pub mod opt;
+pub(super) mod paired;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -111,8 +112,30 @@ pub(crate) enum Cast {
     Bitcast = 11,
 }
 
+/// The fast-math flags the 32-bit float binary operations carry with
+/// `opt::FAST`, as LLVM 3.7 bitcode writes them: 1 unsafe algebra, 2 no NaNs,
+/// 4 no infinities, 8 no signed zeros, 16 allow reciprocal. `VICTORY_SHADER_FAST_BITS`
+/// picks them; unset, 24 (no signed zeros + reciprocal, keeping NaN/infinity
+/// tests intact).
+fn fast_math_bits() -> u64 {
+    static BITS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_FAST_BITS")
+            .ok()
+            .and_then(|v| {
+                let v = v.trim();
+                match v.strip_prefix("0x") {
+                    Some(h) => u64::from_str_radix(h, 16).ok(),
+                    None => v.parse().ok(),
+                }
+            })
+            .map_or(24, |b| b & 0x1F)
+    })
+}
+
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
+    #![allow(dead_code)]
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -326,6 +349,15 @@ impl Module {
         }
     }
 
+    /// (Neptune) If `v` is `0 - x` with a non-constant `x`, returns `Some(x)`.
+    pub fn negation_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, a, x) if self.int_value(a) == Some(0) && !matches!(x, V::Const(_)) => Some(x),
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -517,6 +549,200 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// Constant `u32` value of `v` if `v` is an integer constant or a small
+    /// constant-folded expression (e.g. `and(Const(3), Const(31))` before `FOLD`).
+    pub(crate) fn known_u32(&self, v: V) -> Option<u32> {
+        self.known_u32_depth(v, 4)
+    }
+
+    fn known_u32_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(c) => match self.consts.get(c as usize)?.1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => match &self.insts.get(i as usize)?.op {
+                Op::Bin(op, a, b) => {
+                    let x = self.known_u32_depth(*a, depth - 1)?;
+                    let y = self.known_u32_depth(*b, depth - 1)?;
+                    Some(match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::Mul => x.wrapping_mul(y),
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                        Bin::Shl => x.wrapping_shl(y & 31),
+                        Bin::LShr => x.wrapping_shr(y & 31),
+                        _ => return None,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Sound upper bound on the unsigned 32-bit value of `v` (bounded recursion).
+    pub(crate) fn known_u32_max(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(c) = self.known_u32(v) {
+            return Some(c);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match &self.insts.get(i as usize)?.op {
+            Op::Call(f, args) => match self.funcs.get(*f as usize)?.name.as_str() {
+                // D3D12 guarantees thread-group size <= 1024 (indices 0..=1023).
+                "dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32" => Some(1023),
+                "dx.op.binary.i32" if args.len() == 3 && self.known_u32(args[0]) == Some(40) => {
+                    // UMin(a, b)
+                    match (
+                        self.known_u32_max(args[1], depth - 1),
+                        self.known_u32_max(args[2], depth - 1),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    }
+                }
+                _ => None,
+            },
+            Op::Bin(Bin::And, a, b) => match (
+                self.known_u32_max(*a, depth - 1),
+                self.known_u32_max(*b, depth - 1),
+            ) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+            Op::Bin(Bin::LShr, a, b) => {
+                let k = self.known_u32(*b)?;
+                if k >= 32 {
+                    return Some(0);
+                }
+                let x = self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX);
+                Some(x >> k)
+            }
+            Op::Bin(Bin::Add, a, b) | Op::Bin(Bin::Or, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                x.checked_add(y)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let k = self.known_u32(*b)?;
+                if k >= 32 {
+                    return Some(0);
+                }
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let shifted = (u64::from(x)) << k;
+                u32::try_from(shifted).ok()
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                x.checked_mul(y)
+            }
+            Op::Select(_, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                Some(x.max(y))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(stride)` (multiple of 4, `8..=256`) when `v` is proven to
+    /// satisfy `v % stride == 0` AND `(v + off) % stride == off % stride` for
+    /// every valid LDS byte offset `off <= 65535` (taking 32-bit wrap-around
+    /// into account: power-of-two strides never wrap mod `stride`; non-power-of-two
+    /// strides additionally require a proven no-wrap upper bound on `v`).
+    pub(crate) fn known_u32_stride(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        let valid_stride = |s: u32, max_v: Option<u32>| -> Option<u32> {
+            if !(8..=256).contains(&s) || !s.is_multiple_of(4) {
+                return None;
+            }
+            if s.is_power_of_two() {
+                return Some(s);
+            }
+            let max_v = max_v?;
+            if u64::from(max_v) + 65536 <= u64::from(u32::MAX) {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        match &self.insts.get(i as usize)?.op {
+            Op::Bin(Bin::Shl, _, b) => {
+                let k = self.known_u32(*b)?;
+                if (3..=8).contains(&k) {
+                    Some(1u32 << k)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (base, c) = if let Some(c) = self.known_u32(*b) {
+                    (*a, c)
+                } else {
+                    (*b, self.known_u32(*a)?)
+                };
+                if !(8..=256).contains(&c) || !c.is_multiple_of(4) {
+                    return None;
+                }
+                if c.is_power_of_two() {
+                    return Some(c);
+                }
+                let ub = self.known_u32_max(base, 10)?;
+                let max_v = ub.checked_mul(c)?;
+                valid_stride(c, Some(max_v))
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                // Pattern 1: `(x << k1) + (x << k2)` (e.g. `x*8 + x*4 = x*12`).
+                if let (V::Inst(ia), V::Inst(ib)) = (*a, *b)
+                    && let (
+                        Op::Bin(Bin::Shl, xa, ka),
+                        Op::Bin(Bin::Shl, xb, kb),
+                    ) = (&self.insts[ia as usize].op, &self.insts[ib as usize].op)
+                    && xa == xb
+                    && let (Some(ka), Some(kb)) = (self.known_u32(*ka), self.known_u32(*kb))
+                    && ka <= 7
+                    && kb <= 7
+                    && ka != kb
+                {
+                    let s = (1u32 << ka) + (1u32 << kb);
+                    let ub = self.known_u32_max(*xa, 10)?;
+                    let max_v = ub.checked_mul(s)?;
+                    if let Some(res) = valid_stride(s, Some(max_v)) {
+                        return Some(res);
+                    }
+                }
+                // Pattern 2: `strided_base + c` where `c % s == 0`.
+                let (base, c) = if let Some(c) = self.known_u32(*b) {
+                    (*a, c)
+                } else {
+                    (*b, self.known_u32(*a)?)
+                };
+                let s = self.known_u32_stride(base)?;
+                if !c.is_multiple_of(s) {
+                    return None;
+                }
+                if s.is_power_of_two() {
+                    return Some(s);
+                }
+                let max_v = self.known_u32_max(v, 10)?;
+                valid_stride(s, Some(max_v))
+            }
+            _ => None,
+        }
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads
@@ -548,6 +774,85 @@ impl Module {
         }
         live
     }
+
+    /// The blocks a block's terminator branches to.
+    fn successors(&self, b: usize) -> Vec<usize> {
+        match self.blocks[b].term {
+            Some(Term::Br(t)) => vec![t],
+            Some(Term::CondBr(_, t, f)) => vec![t, f],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gives every loop header one back edge, as DXC's code has:
+    /// vkd3d-proton's DXIL conversion keeps one per header, takes any other
+    /// for a forward edge and then recurses without end over the cycle that
+    /// makes (in programs with wave shuffles). The back edges of a header
+    /// with several go through a new block that joins their phi values.
+    pub fn single_latches(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 {
+            return;
+        }
+        // Depth-first from the entry: an edge to a block still on the stack
+        // is a back edge (the control flow is reducible).
+        let mut state = vec![0u8; n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        let mut latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            let succ = self.successors(b);
+            if k < succ.len() {
+                top.1 += 1;
+                let t = succ[k];
+                match state[t] {
+                    0 => {
+                        state[t] = 1;
+                        stack.push((t, 0));
+                    }
+                    1 => latches.entry(t).or_default().push(b),
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+        for (header, mut from) in latches {
+            from.sort_unstable();
+            from.dedup();
+            if from.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            for &b in &from {
+                let to = |t: usize| if t == header { latch } else { t };
+                self.blocks[b].term = match self.blocks[b].term {
+                    Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                    other => other,
+                };
+            }
+            self.blocks[latch].term = Some(Term::Br(header));
+            for id in self.blocks[header].phis.clone() {
+                let Op::Phi(incoming) = self.insts[id as usize].op.clone() else {
+                    continue;
+                };
+                let ty = self.insts[id as usize].ty;
+                let (back, mut rest): (Vec<_>, Vec<_>) =
+                    incoming.into_iter().partition(|(_, b)| from.contains(b));
+                if back.is_empty() {
+                    continue;
+                }
+                let joined = self.phi(latch, ty);
+                self.set_phi(joined, back);
+                rest.push((joined, latch));
+                self.insts[id as usize].op = Op::Phi(rest);
+            }
+        }
+    }
+
 
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
@@ -825,6 +1130,9 @@ impl Module {
         }
         w.exit();
 
+        // Not in unit tests: their expected bitcode is the plain one.
+        let fast = !cfg!(test) && super::shader_opt() & super::bitcode::opt::FAST != 0;
+        let fast_bits = fast_math_bits();
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -839,6 +1147,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // 32-bit float results carry LLVM fast-math flags under `opt::FAST`.
+                    Op::Bin(op, a, b)
+                        if fast
+                            && fast_bits != 0
+                            && self.types[inst.ty.0 as usize] == TypeDef::Float =>
+                    {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, fast_bits])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1275,5 +1591,46 @@ mod tests {
                 fnv(&bytes)
             );
         }
+    }
+
+    /// A loop header with two back edges gets one, through a new block that
+    /// joins what each brings (vkd3d-proton keeps one per header).
+    #[test]
+    fn a_header_with_two_back_edges_gets_one() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, mid, exit] = [(); 5].map(|()| m.new_block());
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(head));
+        let p = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let x = m.bin(body, Bin::Add, p, one);
+        let c = m.cmp(body, pred::IULT, x, two);
+        m.terminate(body, Term::CondBr(c, head, mid));
+        let y = m.bin(mid, Bin::Add, x, one);
+        let d = m.cmp(mid, pred::IULT, y, two);
+        m.terminate(mid, Term::CondBr(d, head, exit));
+        m.terminate(exit, Term::Ret);
+        m.set_phi(p, vec![(zero, entry), (x, body), (y, mid)]);
+        m.single_latches();
+        let latch = m.blocks.len() - 1;
+        assert_eq!(m.successors(body), [latch, mid]);
+        assert_eq!(m.successors(mid), [latch, exit]);
+        assert_eq!(m.successors(latch), [head]);
+        let phi = |m: &Module, v: V| match v {
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Phi(incoming) => incoming.clone(),
+                op => panic!("{op:?}"),
+            },
+            v => panic!("{v:?}"),
+        };
+        let incoming = phi(&m, p);
+        assert_eq!(incoming[0], (zero, entry));
+        assert_eq!(incoming[1].1, latch);
+        assert_eq!(phi(&m, incoming[1].0), [(x, body), (y, mid)]);
+        assert!(!m.write().is_empty());
     }
 }

@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -64,6 +66,8 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_WIDE_ONLY",
+            "VICTORY_WAVE_PAIRS_ONLY",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -75,6 +79,14 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_SHADER_FAST_BITS",
+            "VICTORY_MESH_LAUNCH",
+            "VICTORY_THREAD_TICKET",
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
+            "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_LOOPS_WAVE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -83,14 +95,67 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // So is whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+        // bytes. Only when on, so the translations cached without it keep
+        // their key.
+        if victory_shader::emit::constants_raw() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // Opt-in shader translation switches (Stage 10 Wave 2/3/9): folded into
+        // the key only when enabled so existing default caches stay valid.
+        for name in [
+            "VICTORY_WAVE64_PAIRED",
+            "VICTORY_WAVE_ZERO_MASK",
+            "VICTORY_RESINFO_MIP_BOUNDS",
+            "VICTORY_RESINFO_SHAPE",
+            "VICTORY_RESINFO_MSAA",
+            "VICTORY_RESINFO_D16",
+            "VICTORY_COMPUTE_WINDOW_COHERENCE",
+            "VICTORY_LDS_ANALYZE",
+            "VICTORY_LDS_WRITE_ONLY_OK",
+        ] {
+            if std::env::var_os(name).is_some_and(|v| v == "1") {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(b"=1\0");
+            }
+        }
         bytes
     });
+    digest(fixed, victory_shader::emit::host_settings(), victory_shader::emit::cbv_mode())
+}
+
+/// [`build`]'s key from the fixed part, the host's settings and how constant buffers are read.
+///
+/// The mode is folded in here and not into the fixed part, which is made once, perhaps before the
+/// host's heaps are probed (`raw_views`, which tells raw twins from none, is set then). Port 5
+/// without raw twins (`CbvMode::RawInSlot`) reads constant buffers through their own slots, a
+/// translation that differs from the same switches' with twins and from the one that was cached
+/// for them before it existed; so only it adds bytes, and the keys of port 5 with twins and of
+/// port 5 off stay as they were.
+fn digest(
+    fixed: &[u8],
+    settings: impl IntoIterator<Item = u32>,
+    mode: victory_shader::emit::CbvMode,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
+    for value in settings {
         hash.update(&value.to_le_bytes());
+    }
+    if mode == victory_shader::emit::CbvMode::RawInSlot {
+        hash.update(b"CBV_MODE=raw_in_slot");
     }
     *hash.finalize().as_bytes()
 }
@@ -115,11 +180,23 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        let wide = victory_shader::emit::wave_wide_only(&hash[..16]);
+        let pairs = victory_shader::emit::wave_pairs_only(&hash[..16]);
+        victory_shader::emit::with_wave_pairs(pairs, || {
+            victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+        })
+        .map_err(|e| e.to_string())
+    };
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -425,6 +502,28 @@ mod tests {
             }
         }
         files
+    }
+
+    /// Port 5 without raw twins has a key of its own; port 5 with twins and port 5 off keep
+    /// the key they had (translations cached for them stay valid).
+    #[test]
+    fn the_key_of_raw_views_in_place_is_its_own_and_the_others_are_unchanged() {
+        use victory_shader::emit::CbvMode::{Cbv, RawInSlot, RawTwin};
+        let fixed = b"translator and switches";
+        let settings = [32, 999_999, 0, 11];
+        let before = |settings: [u32; 4]| {
+            // (what `build` computed before the mode existed)
+            let mut hash = blake3::Hasher::new();
+            hash.update(fixed);
+            for value in settings {
+                hash.update(&value.to_le_bytes());
+            }
+            *hash.finalize().as_bytes()
+        };
+        assert_eq!(digest(fixed, settings, Cbv), before(settings));
+        assert_eq!(digest(fixed, [32, 2_097_151, 1 << 21, 11], RawTwin), before([32, 2_097_151, 1 << 21, 11]));
+        assert_ne!(digest(fixed, settings, RawInSlot), before(settings));
+        assert_ne!(digest(fixed, settings, RawInSlot), digest(fixed, settings, RawTwin));
     }
 
     #[test]

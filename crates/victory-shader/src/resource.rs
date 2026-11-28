@@ -660,7 +660,7 @@ impl<'a> Tracer<'a> {
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((p, 0)) if self.layout[p].root != RootType::Constants => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -951,10 +951,10 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
+        let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
-        let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
@@ -2425,10 +2425,20 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
     // A mask of S0 bits from bit S1, as the upscaler's compiler makes an
-    // immediate sampler's word.
-    if let ("s_bfm_b32", 0, [Operand::Const(w), Operand::Const(at)]) = (inst.name(), k, &src[..]) {
-        let (w, at) = (inline(*w)? & 31, inline(*at)? & 31);
-        return Some(Moved::Const(((1u32 << w) - 1) << at));
+    // immediate sampler's word (Neptune: supports both inline constants and literals).
+    if inst.name() == "s_bfm_b32"
+        && k == 0
+        && let [a, b] = &src[..]
+    {
+        let lit = |op: &Operand| match *op {
+            Operand::Const(c) => inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        if let (Some(w), Some(at)) = (lit(a), lit(b)) {
+            let (w, at) = (w & 31, at & 31);
+            return Some(Moved::Const(((1u32 << w) - 1) << at));
+        }
     }
     let src = src.first()?;
     match (inst.name(), *src) {
@@ -2442,9 +2452,8 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         // that has no inline form; fold more if descriptors need it.
         ("s_brev_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(x.reverse_bits())),
         ("s_not_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(!x)),
-        // shortcut: a literal below 2^31, whose high dword is 0 whether the
-        // hardware extends it with zeros or with its sign.
-        ("s_mov_b64", Operand::Literal(x)) if x >> 31 == 0 => {
+        // (Neptune) 32-bit literal zero-extended into 64-bit scalar register.
+        ("s_mov_b64", Operand::Literal(x)) => {
             Some(Moved::Const(if k == 0 { x } else { 0 }))
         }
         // 64-bit inline integers are sign-extended.

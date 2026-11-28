@@ -11,9 +11,20 @@
 /target/
 /tests/fixtures/*/target/
 
-# Local configuration (contains paths to YOUR files)
+# Local configuration and agent notes (contain paths to YOUR files)
 /victory.toml
-/.victory-game-dir.txt
+/HANDOFF.md
+/bench/
+/.swarm_work/
+/nvidia-sdk/
+/amd-sdk/
+/fidelityfx/
+/D3D12/
+
+# Screenshots / frame captures (never commit game screenshots; keep README banner)
+*.png
+*.jpg
+!/docs/banner.jpg
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -29,6 +40,9 @@
 # Executables, libraries, symbols
 *.exe
 *.dll
+*.log
+*.out
+validate_*.txt
 *.pdb
 *.lib
 *.sys
@@ -77,3 +91,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+__pycache__/
+*.pyc

@@ -16,6 +16,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py", "cpp",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -29,10 +30,28 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "crates/victory-gpu/src/launch_code.rs",
+        "DXIL bytecode compiled from our own crates/victory-gpu/src/launch.hlsl via Windows SDK dxc (no game assets)",
+    ),
+    (
+        "docs/banner.jpg",
+        "original project README banner artwork (no game assets or copyrighted material)",
+    ),
+    (
+        "docs/progress-en.svg",
+        "original PortWatch-style progress bar SVG card for English README (pure vector XML, no game assets)",
+    ),
+    (
+        "docs/progress-ru.svg",
+        "original PortWatch-style progress bar SVG card for Russian README (pure vector XML, no game assets)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

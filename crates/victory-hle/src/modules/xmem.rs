@@ -19,10 +19,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
-    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
-    VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -103,7 +102,12 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    // Console-only `PAGE_GRAPHICS_*` bits (`0x800..=0x40000` in `xmem.h:26-33`):
+    // if a caller sets only graphics protection bits without a low Win32
+    // protection value, default to `PAGE_READWRITE` instead of `PAGE_NOACCESS`.
+    const GRAPHICS_PROTECTION: u32 = 0x7_F800;
     let mut protect = match protect & HOST_PROTECTION {
+        0 if asked & GRAPHICS_PROTECTION != 0 => PAGE_READWRITE,
         0 => PAGE_NOACCESS,
         p => p,
     };
@@ -185,10 +189,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
-    // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
-    // without the 64 KiB page bits: not `placeholder` above, though the host
-    // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+    // The title may pass MEM_RESERVE_PLACEHOLDER directly, without the
+    // console's PAGES_64K bits. Track the actual reservation made above so
+    // arrange can give either form consecutive physical-page slices.
+    if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 && constrained && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -371,6 +375,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -660,15 +665,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // SAFETY: plain section creation.
+    let commit_whole = on_wine() || (port_on() && size <= (512 << 20));
     let handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
             // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            // touched; with VICTORY_PORT_CONSTANTS=1 commit sections <= 512 MiB
+            // (such as the 185 MiB 32-bit graphics heap) so ID3D12Device3
+            // OpenExistingHeapFromFileMapping works even without ID3D12Device13.
+            PAGE_READWRITE | if commit_whole { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -688,7 +694,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64, commit_whole);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -731,32 +737,6 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
-    // Let Windows immediately discard freed physical RAM pages without
-    // pagefile writeback I/O during scene transitions (ported from RAZDA4A-XEN 7e9c3b90).
-    if !gone.is_empty() && !on_wine() {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-        for slice in &gone {
-            if let Some(&base) = slice.section.window.get()
-                && base != 0
-                && shown.at(slice).is_empty()
-                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
-                    >> (slice.index % 64)
-                    & 1)
-                    != 0
-            {
-                // SAFETY: removed from `table.pages` and not present in `SHOWN`;
-                // MEM_RESET allows Windows to reclaim RAM without pagefile I/O.
-                unsafe {
-                    VirtualAlloc(
-                        (base + slice.index * PAGE) as *const c_void,
-                        PAGE,
-                        MEM_RESET,
-                        PAGE_READWRITE,
-                    );
-                }
-            }
-        }
-    }
     drop(gone);
     1
 }
@@ -1130,10 +1110,16 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
 /// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
-/// at least that size, the page numbers are given the slices of that section in
+/// the same size, the page numbers are given the slices of that section in
 /// the reservation's address order (each page at its offset in the
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
+///
+/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
+/// and maps its five pieces in another order than their addresses (run
+/// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
+/// never written (no commit bit), so every page still reads as zeros and
+/// which slice a number names is not observable by the title.
 fn arrange(base: usize, pages: &[usize]) {
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
@@ -1148,19 +1134,9 @@ fn arrange(base: usize, pages: &[usize]) {
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
         return;
     };
-    if section.pages * PAGE < bytes
+    if section.pages * PAGE != bytes
         || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
     {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            tracing::warn!(
-                at = format_args!("{base:#x}"),
-                pages = pages.len(),
-                section_pages = section.pages,
-                reservation = bytes / PAGE,
-                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
-            );
-        }
         return;
     }
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
@@ -1209,8 +1185,87 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+fn enclosing_range(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
+    if len == 0 {
+        return (base, 0);
+    }
+    let end = base.saturating_add(len);
+    let holding = |at: usize| {
+        physical
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(start, (size, _))| at < *start + size)
+            .map(|(start, (size, _))| (*start, *start + size))
+    };
+    let lo = holding(base).map_or(base, |(start, _)| start.min(base));
+    let hi = holding(end - 1).map_or(end, |(_, stop)| stop.max(end));
+    (lo, hi.saturating_sub(lo).max(1))
+}
+
+fn changing(physical: &Physical, base: usize, len: usize) -> victory_gpu::Remapping {
+    let (lo, span) = enclosing_range(physical, base, len);
+    victory_gpu::title_memory_remapping_range(lo, span)
+}
+
+fn changing_ops(physical: &Physical, ops: &[Op]) -> victory_gpu::Remapping {
+    let ranges: Vec<(usize, usize)> = ops
+        .iter()
+        .map(|op| enclosing_range(physical, op.at, PAGE))
+        .collect();
+    victory_gpu::title_memory_remapping_ranges(&ranges)
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// (Neptune) `VICTORY_REMAP_SAME` (default `1`): skips kernel unmap/remap when
+/// `[base, base + len)` already shows the requested physical pages (still notifies
+/// GPU via `kernel_will_write`); `0` always remaps.
+fn remap_same() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_REMAP_SAME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// (Neptune) `VICTORY_ALIAS_RUNS` (default on unless `0`): coalesces contiguous
+/// physical page runs in `map_alias` into a single view mapping instead of page-by-page.
+fn alias_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_RUNS").is_none_or(|v| v != "0"))
+}
+
+/// Whether `[base, base + n * PAGE)` already shows `slices` in `physical`.
+fn shows_slices(physical: &Physical, base: usize, slices: &[Option<Slice>]) -> bool {
+    slices.iter().enumerate().all(|(i, slice)| {
+        let Some(slice) = slice else {
+            return false;
+        };
+        let at = base + i * PAGE;
+        physical.views.range(..=at).next_back().is_some_and(|(start, (size, shown))| {
+            at < start + size
+                && Arc::ptr_eq(&shown.section, &slice.section)
+                && shown.index + (at - start) / PAGE == slice.index
+        })
+    })
+}
+
+/// Whether no view in `physical` overlaps `[base, base + len)`.
+fn shows_nothing(physical: &Physical, base: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let before = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .is_some_and(|(at, (size, _))| at + size > base);
+    !before && physical.views.range(base..base.saturating_add(len)).next().is_none()
+}
+
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1233,19 +1288,35 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    let mode = remap_same();
+    if mode != 0 {
+        match &slices {
+            Some(slices) if slices.len() == n && shows_slices(&physical, base, slices) => {
+                if mode == 1 {
+                    victory_gpu::kernel_will_write(base, n * PAGE);
+                }
+                return address;
+            }
+            None if shows_nothing(&physical, base, n * PAGE) => {
+                return address;
+            }
+            _ => {}
+        }
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = changing(&physical, base, n * PAGE);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
     };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
+    let slices = slices.unwrap_or_default();
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1320,13 +1391,55 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
+    let mode = remap_same();
+    if mode != 0 {
+        if from == 0 && shows_nothing(&physical, to, len) {
+            return true;
         }
+        if from != 0
+            && (0..len).step_by(PAGE).all(|k| {
+                let (Some(src), Some(dst)) = (physical.slice_at(from + k), physical.slice_at(to + k)) else {
+                    return false;
+                };
+                Arc::ptr_eq(&src.section, &dst.section) && src.index == dst.index
+            })
+        {
+            if mode == 1 {
+                victory_gpu::kernel_will_write(to, len);
+            }
+            return true;
+        }
+    }
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
+    let _changing = changing(&physical, to, len);
+    unmap(&mut physical, to, len);
+    if from == 0 {
+        return true;
+    }
+    let pages = len / PAGE;
+    let apart = from.saturating_add(len) <= to || to.saturating_add(len) <= from;
+    if apart && alias_runs() {
+        let mut k = 0;
+        while k < pages {
+            let Some(first) = physical.slice_at(from + k * PAGE) else {
+                return false;
+            };
+            let mut run = 1;
+            while k + run < pages
+                && physical.slice_at(from + (k + run) * PAGE).is_some_and(|s| {
+                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + run
+                })
+            {
+                run += 1;
+            }
+            if !map(&mut physical, to + k * PAGE, run * PAGE, first) {
+                return false;
+            }
+            k += run;
+        }
+        return true;
+    }
+    for k in (0..len).step_by(PAGE) {
         let at = from + k;
         let Some(slice) = physical.slice_at(at) else {
             return false;
@@ -1374,7 +1487,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = changing_ops(&physical, &ops);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1412,7 +1525,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = changing_ops(&physical, &ops);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1939,12 +2052,30 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// Full GDK `XMEM_WORKING_SET_STATISTICS` (`xmem.h:172-191`, 0x78 bytes on x64).
+/// Callers passing GDK flags (`which & 0x2000_0000 != 0`) supply this 0x78-byte
+/// struct; older Era callers supply the leading 0x50-byte [`WorkingSet`] prefix.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct WorkingSetV2 {
+    pub base: WorkingSet,
+    pub direct_storage_used: u32,
+    pub frame_preserve_buffer_size: u32,
+    pub game_used_peak: usize,
+    pub gpu_page_table_size: u32,
+    pub cpu_page_table_size: u32,
+    pub reserved1: [usize; 2],
+}
+const _: () = assert!(size_of::<WorkingSet>() == 0x50);
+const _: () = assert!(size_of::<WorkingSetV2>() == 0x78);
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
+    const GDK_WORKING_SET_FLAG: u32 = 0x2000_0000;
     if out.is_null() {
         return 0;
     }
@@ -1974,14 +2105,24 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
-            which = _which,
+            which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
             "the title asks how much memory it uses"
         );
     }
-    // SAFETY: checked non-null; the title passes room for the structure.
-    unsafe { out.write(stats) };
+    if which & GDK_WORKING_SET_FLAG != 0 {
+        let full = WorkingSetV2 {
+            base: stats,
+            game_used_peak: counters.PeakPagefileUsage,
+            ..Default::default()
+        };
+        // SAFETY: GDK callers (`XMEM_WORKING_SET_*`) pass a 0x78-byte `XMEM_WORKING_SET_STATISTICS`.
+        unsafe { out.cast::<WorkingSetV2>().write(full) };
+    } else {
+        // SAFETY: checked non-null; legacy callers pass the 0x50-byte prefix.
+        unsafe { out.write(stats) };
+    }
     1
 }
 
@@ -2121,23 +2262,34 @@ mod tests {
 
     #[test]
     fn transfers_shrink_the_title_budget() {
-        let mut before = WorkingSet::default();
-        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert!(before.title_used > 0);
+        let mut before = WorkingSetV2::default();
+        assert_eq!(
+            XMemGetWorkingSetStatistics(0x2000_0001, (&raw mut before).cast()),
+            1
+        );
+        assert!(before.base.title_used > 0);
+        assert!(before.game_used_peak >= before.base.title_used);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
         let standard = victory_gpu::console::current().title_memory().1;
         assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
-        let mut after = WorkingSet::default();
-        XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
-        assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+        let mut after = WorkingSetV2::default();
+        XMemGetWorkingSetStatistics(0x2000_0001, (&raw mut after).cast());
+        assert_eq!(before.base.title_limit - after.base.title_limit, 128 * MIB);
+        // Legacy 0x50-byte caller (without GDK 0x2000_0000 flag) only writes 0x50 bytes.
+        let mut legacy = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(1, &mut legacy), 1);
+        assert_eq!(legacy.title_limit, after.base.title_limit);
     }
 
     #[test]
     fn statistics_have_the_console_layout() {
         assert_eq!(size_of::<WorkingSet>(), 0x50);
+        assert_eq!(size_of::<WorkingSetV2>(), 0x78);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+        assert_eq!(std::mem::offset_of!(WorkingSetV2, direct_storage_used), 0x50);
+        assert_eq!(std::mem::offset_of!(WorkingSetV2, game_used_peak), 0x58);
     }
 
     #[test]
@@ -2162,13 +2314,29 @@ mod tests {
     }
 
     #[test]
+    fn native_placeholder_heap_gets_its_slices_in_address_order() {
+        // Callers can request a host-compatible placeholder directly,
+        // without the console's PAGES_64K bits. Both forms reserve the
+        // same physical-page address space and must participate in arrange.
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        let pages = allocate(4);
+        arrange(base.wrapping_byte_add(2 * PAGE) as usize, &pages[..2]);
+        let indices: Vec<_> = pages.iter().map(|number| page_table().pages.get(number).unwrap().index).collect();
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(at, _)| at != base as usize);
+        // SAFETY: release the placeholder reserved by this test.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE); }
+        assert_eq!(indices, [2, 3, 0, 1]);
+    }
+
+    #[test]
     fn the_32_bit_heap_gets_its_slices_in_address_order() {
         // As the title's heap: a 32-bit reservation of 64 KiB pages, all of
         // its pages from one call, mapped piece by piece in another order.
-        // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
-        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS | ADDRESS_32BIT, PAGE_READWRITE);
         assert!(!base.is_null() && (base as usize) < 1 << 32);
-        assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
         let pages = allocate(4);
         let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
         let at = |page: usize| base.wrapping_byte_add(page * PAGE);

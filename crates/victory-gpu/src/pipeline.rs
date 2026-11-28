@@ -61,9 +61,16 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// It is left out: it animates or draws hair strands ([`hair_strands`]),
+    /// or serves rays that do not run ([`idle_without_rays`]).
+    #[cfg(windows)]
+    hair: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Whether the console RDNA2 shader container declares Wave64 execution.
+    #[cfg(windows)]
+    pub(crate) native_wave64: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -100,6 +107,81 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Whether a container's program only makes sense with the title's rays,
+/// which do not run (`VICTORY_RAYS` has them run, and it with them): the
+/// program that tells the screen probes which rays to trace.
+/// shortcut: left out. The AMD driver never ended its pipeline until the
+/// clean-up passes shortened it; once it ran, with no rays behind it, the
+/// whole picture lost light, shadows and reflections.
+#[cfg(windows)]
+fn idle_without_rays(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
+    !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Whether a container's program is one of those that animate and draw hair
+/// strands, by its name. `VICTORY_HAIR` has them run.
+/// shortcut: left out, as some of them do not translate (an address from a
+/// phi) and the others draw lines all over the screen without them.
+#[cfg(windows)]
+fn hair_strands(container: &[u8]) -> bool {
+    static RUN: OnceLock<bool> = OnceLock::new();
+    const NAMES: [&[u8]; 18] = [
+        b"InterpolateStrand",
+        b"HairStrand",
+        b"CS_VisHair",
+        b"PS_Smh",
+        b"CS_InitSimBuffer",
+        b"CS_PreSkinSim",
+        b"CS_SolvePer",
+        b"CS_WavePerSpline",
+        b"CS_EstimateStartPosition",
+        b"CS_CachePrev",
+        b"CS_RestoreSimVelocity",
+        b"CS_UpdatePosePosition",
+        b"CS_GenerateAccessories",
+        b"CSGenerateHair",
+        b"CS_CalculateFireVolumes",
+        b"CS_ProjDecalCut",
+        b"CS_CullMaskPass",
+        b"CS_LodBlend",
+    ];
+    if *RUN.get_or_init(|| std::env::var_os("VICTORY_HAIR").is_some()) {
+        return false;
+    }
+    const END: &[u8] = b"_Wrapped";
+    container
+        .windows(END.len())
+        .enumerate()
+        .filter(|(_, w)| *w == END)
+        .any(|(at, _)| {
+            let before = &container[at.saturating_sub(100)..at];
+            let name = before
+                .rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                .next()
+                .unwrap_or_default();
+            NAMES.iter().any(|n| name.windows(n.len()).any(|w| w == *n))
+        })
+}
+
+#[cfg(windows)]
+fn container_wave64(bytes: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(bytes) else {
+        return false;
+    };
+    if let Some(part) = c.part(victory_shader::FourCC(*b"ACCC")) {
+        return victory_shader::native::fspx_program(part.data)
+            .ok()
+            .is_some_and(|p| p.wave64);
+    }
+    if let Some(part) = c.part(victory_shader::FourCC(*b"DXIL")) {
+        return victory_shader::native_programs(part.data)
+            .ok()
+            .is_some_and(|progs| progs.iter().any(|p| p.wave64));
+    }
+    false
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -115,7 +197,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
+                hair: hair_strands(bytes) || idle_without_rays(bytes),
+                #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                native_wave64: container_wave64(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -139,6 +225,52 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Root slots below 64 whose raw view the shader biases (a user-data
+    /// entry `USER_VIEW_BIAS`), bit per slot: for [`Translated::biased`].
+    pub(crate) bias_slots: u64,
+    /// Root slots below 64 it reads a constant buffer through as a root
+    /// descriptor, bit per slot: for [`Translated::from_cbv`].
+    pub(crate) cbv_slots: u64,
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// Whether the shader adds the bytes the raw view in root slot `slot`
+    /// begins early by.
+    #[inline]
+    pub(crate) fn biased(&self, slot: u8) -> bool {
+        if slot < 64 {
+            return self.bias_slots >> slot & 1 != 0;
+        }
+        self.host.user_data.iter().any(|u| u.slot == slot && u.root == bias_root())
+    }
+
+    /// Whether the root view in slot `slot` is a constant buffer the shader
+    /// reads as a root descriptor.
+    #[inline]
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn from_cbv(&self, slot: u8) -> bool {
+        if slot < 64 {
+            return self.cbv_slots >> slot & 1 != 0;
+        }
+        self.used.iter().any(|u| is_root_cbv(u) && u.slot == slot)
+    }
+}
+
+#[cfg(windows)]
+fn bias_root() -> victory_shader::RootType {
+    victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+}
+
+#[cfg(windows)]
+fn is_root_cbv(u: &victory_shader::UsedResource) -> bool {
+    u.root == victory_shader::RootType::Descriptor && u.kind == victory_shader::ResourceType::Cbv
+}
+
+/// The bits of `slots` below 64, one per slot.
+#[cfg(windows)]
+fn slot_bits(slots: impl Iterator<Item = u8>) -> u64 {
+    slots.filter(|&slot| slot < 64).fold(0, |bits, slot| bits | 1 << slot)
 }
 
 #[cfg(windows)]
@@ -213,17 +345,24 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let chosen = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    let used = chosen.map(|p| p.used.to_vec()).unwrap_or_default();
+    let (used_written, mut write_unknown) = chosen
+        .map(|p| written_used(p, &used))
+        .unwrap_or((Vec::new(), !programs.is_empty()));
+    if programs.len() > 1 {
+        // Another stage's table store could name the same descriptor.
+        write_unknown = true;
+    }
+    let tables =
+        crate::draw::TablePlan::with_written(&used, &host.root_indexed_views, &used_written, write_unknown);
+    let bias_slots = slot_bits(host.user_data.iter().filter(|u| u.root == bias_root()).map(|u| u.slot));
+    let cbv_slots = slot_bits(used.iter().filter(|u| is_root_cbv(u)).map(|u| u.slot));
     Ok(Translated {
         host,
         threads,
@@ -232,6 +371,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        bias_slots,
+        cbv_slots,
     })
 }
 
@@ -406,6 +547,58 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Which [`Translated::used`] buffer descriptors a store or atomic instruction
+/// actually writes (ported from `uiliannn/VItoriaBr 6d97bea`).
+/// Matches the instruction's `rsrc`/SMEM base SGPR against `used`'s UAV
+/// `lower_bound`; any dynamic/VGPR or unmatched store sets `write_unknown`.
+#[cfg(windows)]
+fn written_used(
+    program: &victory_shader::NativeProgram,
+    used: &[victory_shader::UsedResource],
+) -> (Vec<bool>, bool) {
+    use victory_shader::gfx10::{Encoding, Fields, Operand, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (vec![true; used.len()], true);
+    };
+    let mut written = vec![false; used.len()];
+    let mut unknown = false;
+    for inst in code.iter() {
+        let is_store = match inst.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem => {
+                inst.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            }
+            Encoding::Sop1 => inst.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        };
+        if !is_store {
+            continue;
+        }
+        let fields = inst.fields(program.wave64);
+        let descriptor = match &fields {
+            Fields::Buffer { rsrc, .. } => Some(rsrc),
+            Fields::Smem { base, .. } => Some(base),
+            _ => None,
+        };
+        let Some(Operand::Scalar { code, .. }) = descriptor else {
+            unknown = true;
+            continue;
+        };
+        let mut hit = false;
+        for (i, resource) in used.iter().enumerate() {
+            if resource.kind == victory_shader::ResourceType::Uav
+                && resource.lower_bound == u32::from(*code)
+            {
+                written[i] = true;
+                hit = true;
+            }
+        }
+        if !hit {
+            unknown = true;
+        }
+    }
+    (written, unknown)
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -421,6 +614,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Cached skip flag computed at pipeline creation (`hair` or `VICTORY_SKIP_PIPELINES`).
+    #[cfg(windows)]
+    skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -439,7 +635,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // (A load first: a swap writes the line on every bind of a pipeline
+    // bound long ago, from all recording threads.)
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -453,7 +651,7 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || is_skipped(this) {
         return None;
     }
     make::ready(&pipeline(this).host)
@@ -472,11 +670,11 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(windows)]
-fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
+fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
-        .filter(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case("none"))
+        .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
@@ -492,28 +690,28 @@ fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
 }
 
 #[cfg(windows)]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        let parsed = parse_skip_hashes(&value);
-        if !parsed.is_empty() {
-            tracing::info!(count = parsed.len(), "VICTORY_SKIP_PIPELINES active");
-        }
-        parsed
+        parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
+    shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| shader.hair || !hashes.is_empty() && hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
+}
+
+/// Whether one of the containers of the title pipeline `this` matches `f`
+/// (false for null). Known at bind time before any host pipeline is built.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -524,7 +722,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
+        skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
     };
@@ -550,6 +748,52 @@ pub(crate) fn take_drops() -> Vec<(String, u64)> {
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     drops
+}
+
+/// Optional per-compute-shader executed/dropped dispatch counter
+/// (`VICTORY_TRACK_DISPATCHES=1`, diagnostics only). Used to measure exact
+/// executed vs skipped dispatch counts for specific compute shaders (e.g. LDS
+/// analysis rejections).
+#[cfg(all(windows, feature = "diagnostics"))]
+static DISPATCH_TRACK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn track_dispatches_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACK_DISPATCHES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_dispatch(this: This, executed: bool) {
+    if this.is_null() || !track_dispatches_on() {
+        return;
+    }
+    let p = pipeline(this);
+    let Some(cs) = p.shaders.iter().find(|s| s.stage == "compute") else {
+        return;
+    };
+    let mut map = DISPATCH_TRACK.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_or_insert_with(HashMap::new).entry(cs.hash.clone()).or_default();
+    if executed {
+        entry.0 += 1;
+    } else {
+        entry.1 += 1;
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_dispatch_stats() -> Vec<(String, u64, u64)> {
+    if !track_dispatches_on() {
+        return Vec::new();
+    }
+    let map = DISPATCH_TRACK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut out: Vec<(String, u64, u64)> = map
+        .into_iter()
+        .flatten()
+        .map(|(h, (exec, drop))| (h, exec, drop))
+        .collect();
+    out.sort_unstable_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 /// The stage's container, if it has one.
@@ -585,6 +829,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let skipped = skipped_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -592,6 +838,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -655,6 +903,154 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// `D3D12XBOX_DESERIALIZE_SHADER` (`d3d12_xs.h:14106`, 0x20 bytes on x64).
+#[repr(C)]
+pub(crate) struct DeserializeShader {
+    pub(crate) instructions: *const u8,
+    pub(crate) instructions_size: usize,
+    pub(crate) metadata: *const u8,
+    pub(crate) metadata_size: usize,
+}
+const _: () = assert!(size_of::<DeserializeShader>() == 0x20);
+
+/// `D3D12XBOX_DESERIALIZE_GRAPHICS_PIPELINE_STATE` (`d3d12_xs.h:14114`, 0x108 bytes on x64).
+#[repr(C)]
+pub(crate) struct DeserializeGraphicsDesc {
+    pub(crate) root_signature: This,
+    pub(crate) packet: *const u8,
+    pub(crate) packet_size: usize,
+    pub(crate) metadata: *const u8,
+    pub(crate) metadata_size: usize,
+    pub(crate) ps: DeserializeShader,
+    pub(crate) vs: DeserializeShader,
+    pub(crate) gs: DeserializeShader,
+    pub(crate) es: DeserializeShader,
+    pub(crate) hs: DeserializeShader,
+    pub(crate) ls: DeserializeShader,
+    pub(crate) fs: DeserializeShader,
+}
+const _: () = assert!(size_of::<DeserializeGraphicsDesc>() == 0x108);
+
+/// Device method 0x1c8 (slot 57): `DeserializeGraphicsPipelineStateX`.
+///
+/// Validates the `0x108`-byte `D3D12XBOX_DESERIALIZE_GRAPHICS_PIPELINE_STATE`
+/// descriptor (`d3d12_xs.h:14114`), logs the first observed stage/packet shapes
+/// when `VICTORY_DESERIALIZE_PSO=1`, and returns `E_NOTIMPL` unless full
+/// graphics state reconstruction is available (so titles safely fall back to
+/// `CreatePipelineState` / `CreateGraphicsPipelineState` with intact blend/depth/RT state).
+pub(crate) extern "system" fn deserialize_graphics(
+    _: This,
+    desc: *const DeserializeGraphicsDesc,
+    _iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: caller's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // SAFETY: title passes a descriptor pointer (null tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if desc.packet.is_null() || desc.packet_size == 0 {
+        return E_INVALIDARG;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::info!(
+            packet_size = desc.packet_size,
+            meta_size = desc.metadata_size,
+            ps_isa = desc.ps.instructions_size,
+            vs_isa = desc.vs.instructions_size,
+            gs_isa = desc.gs.instructions_size,
+            es_isa = desc.es.instructions_size,
+            hs_isa = desc.hs.instructions_size,
+            ls_isa = desc.ls.instructions_size,
+            fs_isa = desc.fs.instructions_size,
+            "DeserializeGraphicsPipelineStateX: observed Scarlett graphics blob (falling back to CreatePipelineState for full host state)"
+        );
+    }
+    crate::object::E_NOTIMPL
+}
+
+/// `D3D12XBOX_DESERIALIZE_COMPUTE_PIPELINE_STATE` (`d3d12_xs.h:14137`, 0x48 bytes on x64).
+#[repr(C)]
+pub(crate) struct DeserializeComputeDesc {
+    pub(crate) root_signature: This,
+    pub(crate) packet: *const u8,
+    pub(crate) packet_size: usize,
+    pub(crate) metadata: *const u8,
+    pub(crate) metadata_size: usize,
+    pub(crate) cs: DeserializeShader,
+}
+const _: () = assert!(size_of::<DeserializeComputeDesc>() == 0x48);
+
+/// Whether `DeserializeComputePipelineStateX` (device slot 67 / `0x218`)
+/// deserializes offline `FSPX`-format compute PSOs (`VICTORY_DESERIALIZE_PSO=1`).
+///
+/// Default off: titles that ship a pre-serialized cache alongside standard
+/// `CreateComputePipelineStateX` (`0x1f0`) fall back to `0x1f0` on `E_NOTIMPL`,
+/// preserving full DXBC containers (shader names, hashes, and shader cache keys).
+pub(crate) fn deserialize_pso_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_PSO").is_some_and(|v| v == "1"))
+}
+
+/// Device method 0x218 (slot 67): `DeserializeComputePipelineStateX`.
+///
+/// Repacks the four separated compute PSO blobs (`pPacket`, `pMetaData`,
+/// `CS.pGpuInstructions`, `CS.pMetaData`) into an `ACCC` (`FSPX`) DXBC container
+/// and hands out a normal [`Pipeline`] when `VICTORY_DESERIALIZE_PSO=1`.
+pub(crate) extern "system" fn deserialize_compute(
+    _: This,
+    desc: *const DeserializeComputeDesc,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // SAFETY: the title passes its description (null tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if desc.packet.is_null()
+        || desc.packet_size == 0
+        || desc.cs.instructions.is_null()
+        || desc.cs.instructions_size == 0
+        || desc.cs.metadata.is_null()
+        || desc.cs.metadata_size == 0
+    {
+        return E_INVALIDARG;
+    }
+    // SAFETY: lengths checked non-zero and pointers non-null per D3D12.XS contract.
+    let (packet, pso_meta, cs_isa, cs_meta) = unsafe {
+        let packet = std::slice::from_raw_parts(desc.packet, desc.packet_size);
+        let pso_meta = if desc.metadata.is_null() || desc.metadata_size == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(desc.metadata, desc.metadata_size)
+        };
+        let cs_isa = std::slice::from_raw_parts(desc.cs.instructions, desc.cs.instructions_size);
+        let cs_meta = std::slice::from_raw_parts(desc.cs.metadata, desc.cs.metadata_size);
+        (packet, pso_meta, cs_isa, cs_meta)
+    };
+    match victory_shader::native::pack_fspx_compute(packet, pso_meta, cs_isa, cs_meta) {
+        Ok(container) => hand_out(
+            vec![shader("compute", &container)],
+            #[cfg(windows)]
+            None,
+            iid,
+            out,
+        ),
+        Err(e) => {
+            tracing::debug!(error = %e, packet_size = desc.packet_size, cs_meta_size = desc.cs.metadata_size, "DeserializeComputePipelineStateX: unsupported payload layout");
+            crate::object::E_NOTIMPL
+        }
+    }
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -665,7 +1061,7 @@ pub(crate) struct StreamDesc {
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// (PC: 24 and 25); Xbox-specific subobjects 25..=29 match `d3d12_xs.h:14226`.
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -687,6 +1083,15 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        // Xbox-specific subobjects (d3d12_xs.h:14226-14230, verified via MSVC x64):
+        // 25 PIXEL_SHADER_OPTIONS (32B), 26 DEPTH_STENCIL_OPTIONS (24B),
+        // 27 GRAPHICS_SHADER_LIMITS (60B), 28 TESSELLATION_PARAMETERS (12B),
+        // 29 COMPUTE_SHADER_LIMITS (24B).
+        25 => Some((40, None)),
+        26 => Some((32, None)),
+        27 => Some((64, None)),
+        28 => Some((16, None)),
+        29 => Some((32, None)),
         _ => None,
     }
 }
@@ -767,6 +1172,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -803,15 +1210,57 @@ mod tests {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            std::collections::HashSet::from([
-                "0123456789abcdef".to_owned(),
-                "0011223344556677".to_owned(),
-            ])
+            ["0123456789abcdef", "0011223344556677"]
         );
     }
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_store_marks_only_the_table_descriptor_it_names() {
+        let program = victory_shader::NativeProgram {
+            stage: victory_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: vec![victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Uav,
+                root: victory_shader::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: victory_shader::native::StageIo::Cs(victory_shader::native::ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: [
+                0xE078_1000u32, // buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen
+                0x8000_0401,
+                0xBF81_0000, // s_endpgm
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+        };
+        let (written, unknown) = super::written_used(&program, &program.used);
+        assert_eq!(written, [true]);
+        assert!(!unknown);
+
+        let mut load = program;
+        load.code = [0xBF81_0000u32] // s_endpgm
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let (written, unknown) = super::written_used(&load, &load.used);
+        assert_eq!(written, [false]);
+        assert!(!unknown);
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
@@ -915,5 +1364,54 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn xbox_subobjects_25_to_29_advance_stream_and_deserialize_compute_creates_pipeline() {
+        // Verify Xbox-specific subobjects 25..=29 are sized accurately per d3d12_xs.h.
+        assert_eq!(subobject(25), Some((40, None)));
+        assert_eq!(subobject(26), Some((32, None)));
+        assert_eq!(subobject(27), Some((64, None)));
+        assert_eq!(subobject(28), Some((16, None)));
+        assert_eq!(subobject(29), Some((32, None)));
+
+        // Build a minimal valid FSPX compute PSO and deserialize it via 0x218 helper.
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x0e].copy_from_slice(&64u16.to_le_bytes());
+        packet[0x0e..0x10].copy_from_slice(&1u16.to_le_bytes());
+        packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        packet[0x12..0x14].copy_from_slice(&(1u16 << 4).to_le_bytes());
+        let cs_isa = 0xBF81_0000u32.to_le_bytes(); // s_endpgm
+        let mut cs_meta = [0u8; 0x18];
+        cs_meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        cs_meta[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let pso_meta = [0x11u8; 0x14];
+
+        let desc = DeserializeComputeDesc {
+            root_signature: std::ptr::null(),
+            packet: packet.as_ptr(),
+            packet_size: packet.len(),
+            metadata: pso_meta.as_ptr(),
+            metadata_size: pso_meta.len(),
+            cs: DeserializeShader {
+                instructions: cs_isa.as_ptr(),
+                instructions_size: cs_isa.len(),
+                metadata: cs_meta.as_ptr(),
+                metadata_size: cs_meta.len(),
+            },
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(
+            deserialize_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        assert!(!p.is_null());
+        let list = shaders(p);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "compute");
+        let parsed = victory_shader::Container::parse(&list[0].1).unwrap();
+        let accc = parsed.part(victory_shader::FourCC::ACCC).unwrap();
+        assert_eq!(victory_shader::native_programs(accc.data).unwrap().len(), 1);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 }

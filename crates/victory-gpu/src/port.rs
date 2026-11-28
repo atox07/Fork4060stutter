@@ -78,10 +78,11 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// A stretch of title memory opened as a heap through a view of ours.
+/// A stretch of title memory opened as a heap through a view of ours (or directly on its committed section).
 struct Region {
     start: u64,
     end: u64,
+    heap_offset: u64,
     heap: ID3D12Heap,
 }
 
@@ -161,7 +162,8 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     };
     let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    let buffer = crate::inplace::place(device, &region.heap, region.heap_offset + (at - region.start), end - at)
+        .map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
@@ -204,19 +206,32 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         unmap();
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
-    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
-        Ok(heap) => {
+    // Try ID3D12Device13 OpenExistingHeapFromAddress1 first; on Windows builds without
+    // ID3D12Device13 fall back to ID3D12Device3 OpenExistingHeapFromAddress(view) and
+    // finally OpenExistingHeapFromFileMapping(section) for SEC_COMMIT sections.
+    let opened = crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize))
+        .map(|heap| (heap, 0u64, false, "Part"))
+        .or_else(|_| crate::inplace::open(device, crate::inplace::From::Region(view)).map(|heap| (heap, 0u64, false, "Region")))
+        .or_else(|e_addr| {
+            crate::inplace::open(device, crate::inplace::From::Section(section))
+                .map(|heap| (heap, offset, true, "Section"))
+                .map_err(|e_sec| format!("{e_addr}; section fallback: {e_sec}"))
+        });
+    match opened {
+        Ok((heap, heap_offset, release_view, method)) => {
+            if release_view {
+                unmap();
+            }
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
                 section = format_args!("{section:#x}"),
                 offset = format_args!("{offset:#x}"),
                 view = format_args!("{view:#x}"),
-                "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
+                method,
+                "renderer port 1: a stretch of the title's graphics memory opened as a host heap"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap_offset, heap })
         }
         Err(e) => {
             unmap();
@@ -326,7 +341,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe1c80_0000, 0x1000));
+        assert!(!low(0x000e_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 

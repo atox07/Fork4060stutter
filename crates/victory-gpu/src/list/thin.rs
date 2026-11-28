@@ -52,6 +52,33 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// How a list that binds a pipeline of the title's decoration bake is
+/// translated (`VICTORY_THIN_BAKE`, 2 by default; ported from VI-BR-PORT c354528):
+/// - `0`: async worker threads as before;
+/// - `1`: synchronously at the title's call once this list's earlier chunks finish;
+/// - `2`: synchronously after every live list's already-handed-over chunks finish too,
+///   eliminating race-baked skin/clothing noise under `VICTORY_THIN=1`.
+fn in_order() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_THIN_BAKE").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Whether a draw with `pipeline` bound is translated synchronously at the call.
+fn bakes(pipeline: This) -> bool {
+    #[cfg(not(test))]
+    let check = |p| crate::draw::bake_pipeline(p);
+    #[cfg(test)]
+    let check = |p| {
+        let _ = crate::draw::bake_pipeline;
+        p == tests::BAKE
+    };
+    in_order() > 0 && !pipeline.is_null() && check(pipeline)
+}
+
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -66,6 +93,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Calls are translated synchronously at the call (`VICTORY_THIN_BAKE`).
+    here: bool,
 }
 
 impl Drop for Front {
@@ -89,10 +118,65 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        let recording = Arc::new(Recording::new(kind));
+        {
+            let mut live = held(&LIVE);
+            if live.len() >= 256 && live.len().is_power_of_two() {
+                live.retain(|r| r.strong_count() > 0);
+            }
+            live.push(Arc::downgrade(&recording));
+        }
+        self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
+        self.here = false;
+        self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    /// Switches between synchronous decoration-bake translation and async thin
+    /// recording when a pipeline is bound (`VICTORY_THIN_BAKE`).
+    fn bound(&mut self, is_bake: bool) {
+        if is_bake == self.here || self.closed {
+            return;
+        }
+        if !is_bake {
+            self.here = false;
+            return;
+        }
+        let Some(recording) = self.recording.clone() else {
+            return;
+        };
+        self.hand_over();
+        let began = std::time::Instant::now();
+        if in_order() >= 2 {
+            let live: Vec<Arc<Recording>> = held(&LIVE)
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
+            for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
+                other.caught_up();
+            }
+        }
+        recording.caught_up();
+        STATS[5].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        self.here = true;
+    }
+
+    /// Translates the call just written synchronously on the title's thread.
+    fn run_here(&mut self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        let words = std::mem::take(&mut self.words);
+        let draw = words.first().is_some_and(|&w| {
+            let op = w & 0xffff;
+            op == Plain::DRAW as u64
+                || op == Plain::DRAW_INDEXED as u64
+                || op == Plain::EXECUTE_INDIRECT as u64
+        });
+        STATS[4].fetch_add(u64::from(draw), Relaxed);
+        recording.translate_one(words);
     }
 
     #[inline]
@@ -102,7 +186,9 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -125,7 +211,9 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -141,12 +229,24 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
+    }
+
+    /// Hands over what is written and waits until it is translated: the calls
+    /// made so far have reached the list of ours when this returns. Used for
+    /// the copies that must take effect now (into a full-screen video frame),
+    /// whose source the title writes again for the next one.
+    fn flush(&mut self) {
+        let Some(recording) = self.recording.clone() else { return };
+        self.hand_over();
+        let upto = held(&recording.inner).handed;
+        recording.flush_to(upto);
     }
 
     fn close(&mut self) {
@@ -164,13 +264,18 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Recordings begun, for [`Front::bound`] (`VICTORY_THIN_BAKE>=2`).
+static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
+/// Lists of ours nobody uses, closed (backing wrappers hold `host: None` once
+/// detached, so caching up to 256 keeps zero D3D12 allocators pinned).
+const BACKS_MAX: usize = 256;
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
-/// the microseconds that took (all threads), recordings translated, and
-/// recordings let go of in the middle.
+/// the microseconds that took (all threads), recordings translated,
+/// recordings let go of in the middle, bake draws translated at the call,
+/// and microseconds waited before bake draws.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -198,6 +303,10 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Streams handed over, and streams translated: a call is in effect on
+    /// the list of ours once its stream is translated ([`Recording::flush_to`]).
+    handed: u64,
+    translated: u64,
 }
 
 impl Recording {
@@ -223,6 +332,14 @@ impl Recording {
         }
     }
 
+    /// Waits until stream `upto` has been translated.
+    fn flush_to(&self, upto: u64) {
+        let mut inner = held(&self.inner);
+        while inner.translated < upto {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
@@ -242,22 +359,65 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
-            let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let closed = self.translate_on(back, &chunk);
+            self.translated(chunk, closed, true);
+        }
+    }
+
+    /// Waits until all chunks handed over so far have been translated.
+    fn caught_up(&self) {
+        let mut inner = held(&self.inner);
+        let target = inner.handed;
+        while inner.translated < target {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Translates `words` synchronously on the calling thread (`Front::here`).
+    fn translate_one(&self, words: Vec<u64>) {
+        let back = {
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
-            if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
             }
+            inner.back as This
+        };
+        let closed = self.translate_on(back, &words);
+        self.translated(words, closed, false);
+    }
+
+    /// Translates one stream chunk, updating counters; returns whether it closed the list.
+    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let began = std::time::Instant::now();
+        #[cfg(not(test))]
+        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        #[cfg(test)]
+        let (calls, closed) = tests::translate_test(back, stream);
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        closed
+    }
+
+    /// Records completion of a translated chunk (`handed` = popped from `chunks`).
+    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
+        let mut inner = held(&self.inner);
+        inner.kept.push(chunk);
+        if handed {
+            inner.translated += 1;
+            self.moved.notify_all();
+        }
+        if closed {
+            inner.closed = true;
+            let kept = std::mem::take(&mut inner.kept);
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            give_back(kept);
+            STATS[2].fetch_add(1, Relaxed);
+            #[cfg(test)]
+            let _ = crate::queue::line_moved;
+            #[cfg(not(test))]
+            crate::queue::line_moved();
         }
     }
 }
@@ -272,7 +432,24 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_MAX {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                // SAFETY: `inner.back` was allocated via `Box::into_raw(super::boxed_empty(...))`,
+                // is closed, and is owned exclusively by this dropped `Recording`.
+                // Any unsubmitted host list still attached (e.g. an abandoned recording)
+                // is recycled back to `IDLE` instead of destroying its D3D12 allocators.
+                let mut boxed = unsafe { Box::from_raw(inner.back as *mut List) };
+                for part in boxed.earlier.drain(..) {
+                    super::recycle_unused(part.host);
+                }
+                if let Some(host) = boxed.host.take() {
+                    super::recycle_unused(host);
+                }
+                drop(boxed);
+            }
         }
     }
 }
@@ -287,16 +464,22 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed (in tests: dummy pointer; `tests::translate` does not dereference it).
+#[cfg(test)]
+fn back_list(_kind: u32) -> This {
+    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
+}
+
+/// A list of ours, ready for the recording's initial `RESET` (which acquires
+/// an already-reset pooled host list lazily).
+#[cfg(not(test))]
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_empty(kind)).cast_const().cast()
 }
 
 fn start() {
@@ -350,13 +533,30 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws at call {:.2} ({:.0} total), waited {:.2} ms/frame (VICTORY_THIN_BAKE={})",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        s[4],
+        s[4] * frames,
+        s[5] / 1000.0,
+        in_order()
     );
+}
+
+/// Flushes pending thin-list commands and returns the backing host list for an
+/// external PC library (e.g. FidelityFX / OptiScaler) to record onto.
+pub(super) fn caught_up(this: This) -> Option<This> {
+    let front = front(this);
+    if front.closed {
+        return None;
+    }
+    let recording = front.recording.clone()?;
+    front.flush();
+    let back = held(&recording.inner).back;
+    (back != 0).then_some(back as This)
 }
 
 #[inline]
@@ -428,7 +628,7 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -469,6 +669,23 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Work of ours (`super::external`), boxed.
+const EXTERNAL: u64 = after(17);
+const SHADING_RATE: u64 = after(18);
+
+/// Writes down work of ours at this place of a title list's stream
+/// ([`super::external`]); gives it back if the list is not written down.
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    if !wanted() || !on() {
+        return Err(work);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(work);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -504,6 +721,12 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    // Switch before recording the bind so the bind itself runs synchronously
+    // on bake entry or returns to async recording on bake exit.
+    front(this).bound(bakes(pipeline));
+    put_pipeline(this, pipeline);
+}
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -547,8 +770,28 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    let action = super::classify_barrier_groups(count, groups);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    super::note_enhanced_stats(action.stats, action.is_noop());
+    if action.is_noop() {
+        return;
+    }
+    let mut words = [0u64; 17];
+    let len = if action.global_uav {
+        words[0] = 1;
+        1
+    } else {
+        words[0] = (action.scoped_len as u64) << 1;
+        for (i, &r) in action.scoped_textures[..action.scoped_len].iter().enumerate() {
+            words[1 + i] = r as u64;
+        }
+        1 + action.scoped_len
+    };
+    front(this).put(BARRIER_GROUPS, &words[..len]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -645,6 +888,16 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const u32) {
+    let (has_comb, c0, c1) = if combiners.is_null() {
+        (0u64, 0u64, 0u64)
+    } else {
+        // SAFETY: D3D12 specifies 2 combiner dwords when non-null.
+        let (a, b) = unsafe { (*combiners, *combiners.add(1)) };
+        (1, u64::from(a), u64::from(b))
+    };
+    front(this).put(SHADING_RATE, &[u64::from(base_rate), has_comb, c0, c1]);
+}
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -658,11 +911,21 @@ extern "system" fn copy_texture_region(
         return;
     }
     let boxed = !source_box.is_null();
+    // A copy into a full-screen single-mip image (a decoded video frame): what
+    // the list reads must be this copy, so the stream is translated to it
+    // before the call returns. Left to the threads, the frame the list reads
+    // was the one before (the opening video stopped and went on).
+    // SAFETY: the title passes the location; plain read.
+    let video = unsafe { (*dst).resource };
+    let video = crate::resource::is_video_frame(video as crate::object::This);
     front(this).put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
     );
+    if video {
+        front(this).flush();
+    }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -676,6 +939,163 @@ extern "system" fn copy_texture_region_x(
     _flags: u32,
 ) {
     copy_texture_region(this, dst, x, y, z, src, source_box);
+}
+
+/// Whether `op` only updates `crate::draw::State` via `with_state` and has no
+/// queue/upload/barrier/draw side effects that prevent fusing adjacent calls.
+#[inline]
+fn is_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        x if x == Plain::TOPOLOGY as u64
+            || x == Plain::STENCIL_REF as u64
+            || x == Plain::DEPTH_BOUNDS as u64
+            || x == Plain::COMPUTE_TABLE as u64
+            || x == Plain::GRAPHICS_TABLE as u64
+            || x == Plain::COMPUTE_CONSTANT as u64
+            || x == Plain::GRAPHICS_CONSTANT as u64
+            || x == Plain::COMPUTE_VIEW as u64
+            || x == Plain::GRAPHICS_VIEW as u64
+            || x == Plain::SET_PIPELINE as u64
+            || x == VIEWPORTS
+            || x == SCISSORS
+            || x == BLEND_FACTOR
+            || x == HEAPS
+            || x == COMPUTE_CONSTANTS
+            || x == GRAPHICS_CONSTANTS
+            || x == INDEX_BUFFER
+            || x == VERTEX_BUFFERS
+            || x == TARGETS
+    )
+}
+
+/// Whether `op` runs in a run of state calls ([`translate`]): a state call or
+/// a plain draw (which only records on the host list the run holds).
+#[inline]
+fn is_fused(op: u64) -> bool {
+    is_state_op(op) || op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64
+}
+
+/// Runs one call of a run ([`is_fused`]): a draw as `state::draw` and
+/// `state::draw_indexed` do, else a state call.
+#[inline]
+fn run_fused(op: u64, w: &[u64], host: &crate::host::HostList, s: &mut crate::draw::State) {
+    // (As `run_plain` reads arguments.)
+    let arg = |k: usize| w.get(k).copied().unwrap_or(0);
+    if op == Plain::DRAW as u64 {
+        super::count_draw();
+        s.draw(host, Word::unword(arg(0)), Word::unword(arg(1)), Word::unword(arg(2)), Word::unword(arg(3)));
+        return;
+    }
+    if op == Plain::DRAW_INDEXED as u64 {
+        super::count_draw();
+        s.draw_indexed(
+            host,
+            Word::unword(arg(0)),
+            Word::unword(arg(1)),
+            Word::unword(arg(2)),
+            <i32 as Word>::unword(arg(3)),
+            Word::unword(arg(4)),
+        );
+        return;
+    }
+    if op == Plain::SET_PIPELINE as u64
+        && let Some(&p) = w.first()
+    {
+        crate::pipeline::bound(Word::unword(p));
+    }
+    run_state_op(op, w, host, s);
+}
+
+#[inline]
+fn slice_at<T>(w: &[u64], from: usize, count: usize) -> &[T] {
+    let ptr: *const T = at(w, from, count);
+    if ptr.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: the stream stores `count` valid values packed by `put_with`.
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+}
+
+#[inline]
+fn run_state_op(op: u64, w: &[u64], host: &crate::host::HostList, s: &mut crate::draw::State) {
+    let w0 = w.first().copied().unwrap_or(0);
+    let w1 = w.get(1).copied().unwrap_or(0);
+    let w2 = w.get(2).copied().unwrap_or(0);
+    match op {
+        x if x == Plain::TOPOLOGY as u64 => s.set_topology(host, Word::unword(w0)),
+        x if x == Plain::STENCIL_REF as u64 => s.set_stencil_ref(host, Word::unword(w0)),
+        x if x == Plain::DEPTH_BOUNDS as u64 => s.set_depth_bounds(host, Word::unword(w0), Word::unword(w1)),
+        x if x == Plain::COMPUTE_TABLE as u64 => s.set_table(true, Word::unword(w0), Word::unword(w1)),
+        x if x == Plain::GRAPHICS_TABLE as u64 => s.set_table(false, Word::unword(w0), Word::unword(w1)),
+        x if x == Plain::COMPUTE_CONSTANT as u64 => s.set_constants(true, Word::unword(w0), &[Word::unword(w1)], Word::unword(w2)),
+        x if x == Plain::GRAPHICS_CONSTANT as u64 => s.set_constants(false, Word::unword(w0), &[Word::unword(w1)], Word::unword(w2)),
+        x if x == Plain::COMPUTE_VIEW as u64 => s.set_view(true, Word::unword(w0), Word::unword(w1)),
+        x if x == Plain::GRAPHICS_VIEW as u64 => s.set_view(false, Word::unword(w0), Word::unword(w1)),
+        x if x == Plain::SET_PIPELINE as u64 => s.set_pipeline(Word::unword(w0)),
+        VIEWPORTS => {
+            let n = w0 as usize;
+            s.set_viewports(host, slice_at(w, 1, n));
+        }
+        SCISSORS => {
+            let n = w0 as usize;
+            s.set_scissors(host, slice_at(w, 1, n));
+        }
+        BLEND_FACTOR => {
+            let n = w0 as usize;
+            let ptr: *const [f32; 4] = at(w, 1, n);
+            // SAFETY: stream holds a valid `[f32; 4]` when `n != 0`.
+            s.set_blend_factor(host, unsafe { ptr.as_ref() });
+        }
+        HEAPS => {
+            let n = w0 as usize;
+            s.set_heaps(slice_at(w, 1, n));
+        }
+        COMPUTE_CONSTANTS => {
+            let count = w1 as usize;
+            s.set_constants(true, w0 as u32, slice_at(w, 2, count), (w0 >> 32) as u32);
+        }
+        GRAPHICS_CONSTANTS => {
+            let count = w1 as usize;
+            s.set_constants(false, w0 as u32, slice_at(w, 2, count), (w0 >> 32) as u32);
+        }
+        INDEX_BUFFER => {
+            let n = w0 as usize;
+            let ptr: *const IndexView = at(w, 1, n);
+            // SAFETY: stream holds an `IndexView` when `n != 0`.
+            s.set_index_buffer(unsafe { ptr.as_ref() });
+        }
+        VERTEX_BUFFERS => {
+            let start = w0 as u32;
+            let count = (w0 >> 32) as u32;
+            if w1 == 0 {
+                s.clear_vertex_buffers(start, count);
+            } else {
+                let ptr: *const VertexView = at_or(w, 2);
+                let views = if ptr.is_null() || count == 0 {
+                    &[]
+                } else {
+                    // SAFETY: stream holds `count` `VertexView` entries when `w1 != 0`.
+                    unsafe { std::slice::from_raw_parts(ptr, count as usize) }
+                };
+                s.set_vertex_buffers(start, views);
+            }
+        }
+        TARGETS => {
+            let n = (w0 as usize).min(8);
+            let mut handles = [0u64; 8];
+            let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+            for (k, h) in handles.iter_mut().enumerate().take(n) {
+                if w1 >> k & 1 != 0 {
+                    *h = place(k);
+                }
+            }
+            let depth = if w2 != 0 { place(n) } else { 0 };
+            s.set_targets(host, &handles[..n], depth);
+        }
+        _ => {}
+    }
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
@@ -699,7 +1119,53 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             held(uploads).push(block);
             continue;
         }
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (A recording let go of drops it unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if is_fused(op) {
+            if super::host_list(list).is_none() {
+                // Nothing records: a draw is counted, a pipeline noted.
+                if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+                    super::count_draw();
+                } else if op == Plain::SET_PIPELINE as u64
+                    && let Some(&p) = w.first()
+                {
+                    crate::pipeline::bound(Word::unword(p));
+                }
+                continue;
+            }
+            // A run of state calls and plain draws under one lock of the
+            // list's state (a draw alone took the lock and looked the host
+            // list up again).
+            super::with_state(list, |host, state| {
+                run_fused(op, w, host, state);
+                while i < stream.len() {
+                    let next_op = stream[i] & 0xffff;
+                    if !is_fused(next_op) {
+                        break;
+                    }
+                    if (calls + 1) % 64 == 0 {
+                        skip = left();
+                        if skip {
+                            break;
+                        }
+                    }
+                    let next_len = (stream[i] >> 16) as usize;
+                    let next_w = &stream[i + 1..i + 1 + next_len];
+                    i += 1 + next_len;
+                    calls += 1;
+                    run_fused(next_op, next_w, host, state);
+                }
+            });
             continue;
         }
         if run_plain(op, list, w) {
@@ -719,32 +1185,18 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+            BARRIER_GROUPS => {
+                let mut action = super::EnhancedAction::empty();
+                if n & 1 != 0 {
+                    action.global_uav = true;
+                } else {
+                    let scoped = ((n >> 1) & 0x1f).min(16).min(w.len().saturating_sub(1));
+                    action.scoped_len = scoped;
+                    for (i, &ptr) in w[1..1 + scoped].iter().enumerate() {
+                        action.scoped_textures[i] = ptr as This;
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                super::apply_enhanced_action(list, &action);
             }
             CLEAR_RTV => {
                 super::clear_rtv(
@@ -779,9 +1231,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            SHADING_RATE if w.len() >= 4 => {
+                let comb = [w[2] as u32, w[3] as u32];
+                let ptr = if w[1] != 0 { comb.as_ptr() } else { std::ptr::null() };
+                super::set_shading_rate(list, w[0] as u32, ptr);
+            }
             _ => {}
         }
     }
+    super::flush_counts();
     (calls, closed)
 }
 
@@ -802,7 +1260,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 51] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -846,6 +1304,7 @@ const MINE: [(usize, *const ()); 50] = [
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
     (78, dispatch_x as *const ()),
+    (124, shading_rate as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
@@ -858,12 +1317,89 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    pub(super) const BAKE: This = 0x1000 as This;
+    static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
+
+    pub(super) fn translate_test(_list: This, stream: &[u64]) -> (u64, bool) {
+        let (mut i, mut calls, mut closed) = (0, 0, false);
+        while i < stream.len() {
+            let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+            let w = &stream[i + 1..i + 1 + len];
+            i += 1 + len;
+            calls += 1;
+            if op == CLOSE {
+                closed = true;
+            } else if op == Plain::TOPOLOGY as u64 {
+                held(&LOG).push((w[0], TITLE.get()));
+            }
+        }
+        (calls, closed)
+    }
+
+    #[test]
+    fn a_bake_is_translated_at_the_call_after_what_came_before() {
+        TITLE.set(true);
+        held(&LOG).clear();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || loop {
+                let next = {
+                    let ready = held(&READY);
+                    let (mut ready, _) = WORK
+                        .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
+                        .unwrap_or_else(|e| e.into_inner());
+                    ready.pop_front()
+                };
+                match next {
+                    Some(r) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        r.run();
+                    }
+                    None if stop.load(Acquire) => break,
+                    None => {}
+                }
+            })
+        };
+        let topology = Plain::TOPOLOGY as u64;
+        let (mut a, mut b) = (Front::default(), Front::default());
+        a.begin(0, std::ptr::null());
+        b.begin(0, std::ptr::null());
+        b.put(topology, &[1]);
+        b.hand_over();
+        a.put(topology, &[2]);
+        assert!(held(&LOG).is_empty());
+        a.bound(bakes(BAKE));
+        {
+            let mut log = held(&LOG).clone();
+            log.sort();
+            assert_eq!(log, [(1, false), (2, false)]);
+        }
+        a.put(topology, &[3]);
+        assert_eq!(held(&LOG).last(), Some(&(3, true)));
+        b.put(topology, &[4]);
+        a.bound(bakes(std::ptr::null()));
+        a.put(topology, &[5]);
+        assert_eq!(held(&LOG).len(), 3);
+        a.close();
+        b.close();
+        a.recording.as_ref().unwrap().wait();
+        b.recording.as_ref().unwrap().wait();
+        let log = held(&LOG).clone();
+        assert_eq!(log.len(), 5);
+        assert!(log[3..].contains(&(4, false)) && log[3..].contains(&(5, false)));
+        stop.store(true, Release);
+        worker.join().unwrap();
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -899,13 +1435,53 @@ mod tests {
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
     }
 
+    /// Work of ours written down in a stream is taken out of it once: run
+    /// on the list the stream is translated on, or dropped unrun when the
+    /// recording was let go of (or there is no host list).
+    #[test]
+    fn external_work_is_taken_out_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let make = || -> super::super::External {
+            let guard = Counted(dropped.clone());
+            let ran = ran.clone();
+            Box::new(move |_| {
+                let _kept = &guard;
+                ran.fetch_add(1, Relaxed);
+                true
+            })
+        };
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        let (calls, closed) = translate(std::ptr::null(), &s, || true);
+        assert_eq!((calls, closed), (3, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
+        // Not let go of, but without a host list behind it: dropped unrun.
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        f.recording = None;
+    }
+
     /// A view's record is the one at the call, also if its slot is written
     /// again right after.
     #[test]
     fn a_target_is_the_one_at_the_call() {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
-        slot[1] = 99;
+        std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }

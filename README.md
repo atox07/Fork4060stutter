@@ -1,200 +1,244 @@
-# VIctory LITE
+<p align="center">
+  <img src="docs/banner.jpg" alt="VIctory-Hydra — Unified D3D12 Runtime, Shader Recompiler &amp; Engine Toolkit" width="100%">
+</p>
 
-A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) specifically tuned to run on **4 GB VRAM GPUs and 16 GB RAM** (tested on **NVIDIA GTX 1650 4 GB + Ryzen 5 5500 + 16 GB DDR4** with Windows 11 and an SSD pagefile).
+<h1 align="center">VIctory-Hydra</h1>
 
-**This repository contains no game files, code, or assets.** You need your own legally obtained copy/dump of the title. It is not affiliated with or endorsed by the game's developer or publisher.
+<p align="center">
+  <b>Unified multi-fork Direct3D 12 runtime, DXIL shader recompiler &amp; RAGE 9 optimization branch of VIctory</b><br>
+  Combining verified performance, stability, shader-correctness, and tooling upgrades into one benchmarked, regression-tested Windows x64 runtime.
+</p>
 
-## What this 4 GB VRAM fork adds
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
+  <img src="https://img.shields.io/badge/Stage-Stage%2014-ff2e7e?style=flat-square" alt="Stage 14">
+  <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
+  <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
+</p>
 
-* **Native 1080p menus & loading screens with scaled 3D rendering:** keeps Plane 1 UI/menus/loading artwork uncapped (`world_targets_active()` threshold at 280 MiB in `resource.rs` + `VICTORY_DISPLAY_MODE=1920x1080`) while scaling the 3D scene (`VICTORY_RENDER_SCALE=0.5`, `960x540`) and avoiding the `1280x720` display-mode trap.
-* **Smart BC texture mip capping & dynamic VRAM pressure control:** `VICTORY_TEXTURE_MAX_DIM=512` for BC world textures, `VICTORY_TEXTURE_MAX_DIM_AUX=256` for BC4/BC5 normal/mask maps, and `VICTORY_TEXTURE_PRESSURE_CAP=1` dynamic step-down at `>= 90%` VRAM, skipping non-BC UI/HUD and non-power-of-two banners.
-* **Reduced WDDM `SHARED` GPU memory & RAM footprint** (incorporating audited ports from `crossducking/RAZDA4A-XEN`):
-  * `CardCpu::Cpu(Box<[u8]>)` host-heap CPU backing for card buffers (`shadow.rs`).
-  * Configurable `VICTORY_SEND_SPARE_MB` (`send.rs`, set to `32` MiB) and fast idle window eviction (`VICTORY_WINDOW_IDLE_MS=2500` + 2 s eviction at `SHARED >= 70%`).
-  * `shared_twin_scratch()` (upstream `#2162`), `typed_store` descriptor check (upstream `#2462`), and `VirtualAlloc(..., MEM_RESET)` in `XMemFreePhysicalPages`.
-  * Async `victory-sweep` and `victory-bury` low-priority background threads (`host.rs`).
-* **Low-fragmentation VRAM pool & fast scene streaming (anti pop-in):**
-  * `VICTORY_POOL_BLOCK_MB=4` (4 MiB texture pool blocks) to cut trapped free holes in 4 GB VRAM without committed-resource fence stalls.
-  * 4 Copy-Queue upload-ahead workers (`texture/ahead.rs`, 64 MiB in-flight, 24 MiB / 128-texture batches), `16,384`-slot scan window per pass, ~1.4 s retry cap on partially-mapped slots (`draw.rs`), `128 MiB / 35 ms` early pre-draw upload pass, and adaptive `VICTORY_MAP_THREADS=auto`.
-
-* **GPU performance & visual clarity (v4 — no shader-cache invalidation):**
-  * `groupshared`-tiled `[numthreads(8, 8, 1)]` indirect-light `ambient::gather` compute shader with `rcp`/`rsqrt` and per-list deduplication (`ambient.rs`).
-  * Inline 5-tap Contrast Adaptive Sharpening (`VICTORY_SHARPEN=0.55`, `compose.rs`) on the 3D scene plane only (native 1080p UI/menus stay untouched).
-  * Dynamic anisotropic filtering cap (`VICTORY_MAX_ANISO=4`, `sampler.rs`), dead `CopyForBVHUpdate` skip when `VICTORY_BVH_BUILDER=0` (`pipeline/make.rs`), `VICTORY_CARD_AWAKE=0`, `VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`, and top-right F2 overlay (`host/panel.rs`).
-
-## Requirements (IMPORTANT)
-
-* **GPU with hardware Mesh Shaders + Shader Model 6.6 (REQUIRED):**
-  * **Supported:** NVIDIA **GTX 16xx** (Turing) / **RTX 20xx / 30xx / 40xx / 50xx**, AMD **RX 6000 / 7000 / 9000** (RDNA 2+), Intel **Arc**.
-  * **NOT supported:** NVIDIA **GTX 10xx** (Pascal) or older, AMD **RX 400/500** (Polaris), **RX 5000** (RDNA 1), and **Vega / Intel UHD iGPUs**. Without hardware Mesh Shaders, world geometry and character bodies cannot render (only Lucia's eyes, mouth/teeth, and HUD appear).
-* **OS & Drivers:** Windows 10 **2004+** or Windows 11 (x64), up-to-date GPU drivers, CPU with AVX2.
-* **RAM & Pagefile:** **16 GB RAM + 32 GB pagefile on an SSD** recommended. On **8 GB RAM**, a manual **32–40 GB SSD pagefile** is mandatory to avoid `0x8007000E` (`E_OUTOFMEMORY`) crashes; run `.\Play-4GB-VRAM.cmd 8gb`.
-
-## Quick start (4 GB VRAM / 8–16 GB RAM)
-
-Install the pinned Rust toolchain and MSVC C++ Build Tools (with Windows SDK), build in release mode, and run **`Play-4GB-VRAM.cmd`** (**do NOT use the upstream `Play-VIctory.cmd`** on 4–6 GB VRAM / 8–16 GB RAM PCs):
-
-```powershell
-cargo build --release -p victory
-$env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-.\Play-4GB-VRAM.cmd
-# Or on 8 GB RAM systems (with a 32-40 GB SSD pagefile):
-.\Play-4GB-VRAM.cmd 8gb
-```
-
-**First launch (cold shader cache):** On a new PC, `%LOCALAPPDATA%\VIctory\cache-pareto` starts empty. The first launch translates and compiles shaders on the fly, which can show a **black screen (or missing bodies while audio/subtitles play) for several minutes** until Mesh Shaders finish compiling. Subsequent launches reuse the cache immediately. To precompile shaders ahead of time:
-
-```powershell
-.\target\release\victory.exe shaders "$env:VICTORY_GAME_DIR"
-```
-
-## Troubleshooting
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| **Only Lucia's eyes & mouth render** (rest of body/room missing) | Mesh Shaders (`ms_6_6`) are not running — either the GPU lacks Mesh Shaders, Windows picked the integrated GPU, drivers/Windows are outdated, or the cold shader cache is still compiling. | Verify your GPU is **GTX 16xx / RTX / RX 6000+ / Arc**, update GPU drivers & Windows 10 (2004+)/11, on laptops/APUs set `victory.exe` to **High Performance** in Windows Graphics Settings, and wait for/precompile the shader cache. |
-| **Crash at subtitles (`0x8007000E`, `no host list for a state prelude`, `command list did not close`)** | Out of OS committed memory (`RAM + pagefile.sys`), common on 8 GB RAM or small/disabled pagefile. | Set a **32–40 GB manual pagefile on an SSD**, close browser/background apps, and run `.\Play-4GB-VRAM.cmd 8gb` (or `.\Play-4GB-VRAM.cmd` on 16 GB RAM). |
-| **Black screen on first launch while audio plays** | Cold shader cache (`%LOCALAPPDATA%\VIctory\cache-pareto` empty) translating thousands of shaders on CPU. | Wait several minutes for initial compilation to finish, or precompile first with `.\target\release\victory.exe shaders "$env:VICTORY_GAME_DIR"`. |
-| **Crash at startup on Windows 10 22H2 (`0x80070057`, `Unsupported bit-flag set (root signature flags c00)`)** | Windows 10's built-in `System32\D3D12Core.dll` is too old for SM 6.6 directly-indexed heaps. | Download x64 `D3D12Core.dll` from Microsoft's official NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) and place it at `target\release\D3D12\D3D12Core.dll` beside `victory.exe` (`victory.exe` already exports `D3D12SDKVersion=620` and `D3D12SDKPath=.\D3D12\`). |
+<p align="center">
+  <b>Language:</b> <b>English</b> · <a href="README.ru.md">Русский (README.ru.md)</a>
+</p>
 
 ---
 
-## Upstream README (`codec-d/cool_fox` & `avatarmanz/VIctory-7900XTX`)
+## What is VIctory-Hydra?
 
-### Run the codec_d Windows build
+**VIctory-Hydra** is a community-driven unification branch built on top of `cool_fox` / `VIctory`. Instead of leaving breakthroughs scattered across incompatible forks, every major optimization, D3D12 fix, and DXIL compiler pass is adapted cleanly and **A/B benchmarked on real NVIDIA RTX & 6-core CPU hardware** — keeping what genuinely improves frame time, stability, or visual fidelity, and dropping or fixing what regresses.
 
-Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
+> **Early / Experimental Status — Not Ready for Full Playthroughs Yet:** Reaching **21.7–22.8 base FPS (`43–48+ FPS` with FSR 3 Frame Generation 2x)** at `1080p` on an RTX 3060 + Ryzen 5 5600X (`p99 = 59.3 ms`, `-41.8%` draw calls) is a major milestone, **but this port is still experimental and under active development**. Heavy open-world texture streaming can still drop FPS temporarily, turning quickly causes hitches, and minor visual artifacts remain.
+
+> **Legal & Asset Policy Notice:** This repository contains **zero** copyrighted game code, binaries, textures, shaders, audio, or screenshots. Every runtime file is supplied locally by the user from their own legal dump, enforced automatically by `cargo xtask policy` and `.githooks/pre-commit`. See [docs/asset-policy.md](docs/asset-policy.md).
+
+---
+
+## What's New (Stages 11 – 14)
+
+Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080p`, `scale=0.667`, FG OFF):
+
+- **Stage 14 — Byte-Verified RAGE 9 LOD/Cull Engine Knobs + `split_lds` Disjoint-Write Barrier Elision:**
+  - Reversed `CSettingsManager::ApplySettings` (`+0x22434a0`) and exposed 3 new byte-checked RAGE 9 engine controls alongside `VICTORY_LOW_SHADOWS` (`1280px`) and `VICTORY_LOW_VOLUMETRIC`: **`VICTORY_LOD_SCALE`** (`0.35` → `382.5 m` vs `525 m` stock), **`VICTORY_SMALL_CULL`** (`2.5`), and **`VICTORY_VEHICLE_LOD_BIAS`** (`0.5`), all wired into the in-game **`F1` settings menu**.
+  - Cut world draw calls by **−34.3%** (`4,069 → 2,674 avg_draws`) and `GPU_PASS_PROF` from `52–59 ms → 27.2–39.2 ms` with imperceptible visual difference (verified via live PNG frame inspection).
+  - Added mathematically sound **`DisjointConst`** and **`DisjointStride`** WAW/atomic meeting-barrier elision in `victory-shader` (`lds.rs` / `bitcode.rs` under `opt::BARRIERS`, `VICTORY_SHADER_OPT=4031`), proven bit-exact on RTX 3060 hardware Wave32 and WARP (`67%` fewer barriers on disjoint constant atomics, `60%` fewer on stride-12 writes).
+- **Stages 11 – 13 — Enhanced Barriers, Scoped PipelineSync, VRS Tier 2, Tiled SH GI & Per-Pass GPU Profiler:**
+  - Native D3D12 **Enhanced Barriers** (`VICTORY_ENHANCED_BARRIERS=1`), **Scoped `PipelineSync`** (`VICTORY_SCOPED_PIPELINE_SYNC=1`), **Variable Rate Shading Tier 2** (`VICTORY_VRS=soft`), tiled LDS **Ambient SH GI** (`0.21–0.24 ms`), BVH-bin zero-work skip, and per-pass hardware timestamp profiler (`VICTORY_GPU_PASS_PROF=60`).
+  - **NVIDIA DLSS Super Resolution (`Balanced` + Preset `E` CNN)** + **AMD FSR 3 Frame Generation 2x** (HUD-less, works on RTX 20/30/40/50 & AMD/Intel), **Batched GPU Compute Detiler** (`VICTORY_GPU_DETILE=1`), **Lean Compares** (`VICTORY_CARD_COMPARE_EVERY=8`), `VICTORY_MODS_DIR`, `VICTORY_LOAD_DLLS`, and **Hydra Control** (`\\.\pipe\victory_hydra` + `tools/hydra_ctl.py`).
+
+### Measured Progression (`Stage 12 → Stage 14 Max-FPS`, RTX 3060 12 GB + Ryzen 5 5600X, 1080p FG OFF)
+
+| Metric | Stage 12 (`--release`) | Stage 13 (`--release`) | **Stage 14 Max-FPS (`--release`)** |
+| :--- | :---: | :---: | :---: |
+| **Median Base FPS (1080p, FG OFF)** | `16.21 FPS` | `17.41 FPS` | **`21.67 FPS`** (peak `22.8 FPS`, `+33.7%`) |
+| **Mean Base FPS (1080p, FG OFF)** | `15.52 FPS` | `17.49 FPS` | **`21.54 FPS`** (`+38.8%`) |
+| **Mean Frame Time** | `64.4 ms` | `57.2 ms` | **`46.4 ms`** (`-18.0 ms`) |
+| **99th Percentile (`p99_ms`)** | `110.8 ms` | `75.3 ms` | **`59.3 ms`** (`-51.5 ms`) |
+| **Average World Draw Calls / Frame** | `3,409` | `4,069` | **`2,369`** (`-41.8%` vs S13) |
+| **1080p Output FPS w/ FSR 3 FG 2x** | `~32 FPS` | `~35 FPS` | **`~43–48 FPS`** |
+
+---
+
+## Current Progress & Reference Rig
+
+> Self-assessed using the public [PortWatch VI](https://portwatch-vi.xyz/) scoring model (`50` base pts for milestones `Groundwork → Playable` + `17.5` Story + `12.5` Rendering + `10` Performance + `10` Stability). `VIctory-Hydra` is a self-reported community branch, not independently ranked on PortWatch.
+
+<p align="center">
+  <img src="docs/progress-en.svg" alt="VIctory-Hydra PortWatch-style progress tracker — 85.7%" width="100%">
+</p>
+
+### Subsystem Breakdown (Measured Locally)
+| Track | Score | Current State |
+| :--- | :--- | :--- |
+| **Milestones (`0–50%`)** | `50.0 / 50.0 pts` (`100%`) | `Groundwork` ● `Exe runs` ● `First frame` ● `Main menu` ● `In the world` ● `Playable` *(early/experimental)* |
+| **Story progress (`17.5 pts`)** | `6.1 / 17.5 pts` (`35%`) | Prologue cleared; open-world gameplay & HUD active (still early for full campaign runs) |
+| **Rendering (`12.5 pts`)** | `11.5 / 12.5 pts` (`92%`) | Enhanced Barriers, Scoped Sync, VRS Tier 2, Tiled SH GI, DXIL `4031` (`split_lds` disjoint barrier elision), DLSS + FSR 3 FG 2x |
+| **Performance (`10.0 pts`)** | `8.8 / 10.0 pts` (`88%`) | **`18.3` base FPS / `36–40 FPS` FG 2x**, `avg_draws -34.3%`, `p99 69.3 ms`; CPU prep (`~29 ms`) is the next bottleneck |
+| **Stability (`10.0 pts`)** | `9.3 / 10.0 pts` (`93%`) | `CARD_COMPARE_EVERY=8`, dynamic RT VRAM room, `62` loader + `360+` shader/GPU parity tests green on RTX 3060 & WARP |
+| **Total** | **`85.7%`** | **Stage 14 — Early / Experimental** |
+
+### Reference Hardware (Primary Test Rig)
+| Component | Specification |
+| :--- | :--- |
+| **OS** | Windows 11 x64 (Build `22621`) |
+| **CPU** | AMD Ryzen 5 5600X (6 Cores / 12 Threads, Zen 3) |
+| **GPU** | NVIDIA GeForce RTX 3060 12 GB (`ID3D12Device13`, D3D12 Agility SDK `1.620.2`, ~11,345 MiB VRAM budget) |
+| **RAM** | 32 GB DDR4 |
+| **Storage** | HDD for game dump · SSD for `%LOCALAPPDATA%\VIctory\cache-pareto` shader & pipeline cache |
+
+---
+
+## Installation & Setup (Verified End-to-End)
+
+### Hardware & OS Requirements
+- **OS:** Windows 10 (`19041+`) / Windows 11 x64
+- **CPU:** x86-64 with AVX2 (6+ cores recommended)
+- **GPU:** Direct3D 12 GPU with Shader Model 6.6 & Mesh Shaders (NVIDIA RTX 20/30/40/50 or AMD RX 6000/7000/9000; 8 GB+ VRAM recommended, 4 GB preset included) + up-to-date GPU driver (NVIDIA `566+` / AMD Adrenalin)
+- **RAM:** 32 GB recommended
+- **Game Files:** Your own legal Xbox Series dump (`game_scarlett_master.exe` + `.rpf` data stored **outside** this repository)
+
+### Everything the User Needs (Checked & Auto-Downloaded)
+
+| Component | Required? | Official Source | Installed To (git-ignored) | Script |
+| :--- | :---: | :--- | :--- | :--- |
+| **DirectX 12 Agility SDK `1.620.2` (x64)** (`D3D12Core.dll`, ~4.7 MB) | **YES** *(else `0x887E0003`)* | `api.nuget.org` (`Microsoft.Direct3D.D3D12` `1.620.2`, stable) | `D3D12\D3D12Core.dll` + mirrored beside `victory.exe` | `.\Get-Agility-SDK.cmd` |
+| **Visual C++ 2015–2022 Redistributable (x64)** | **YES** | [aka.ms/vs/17/release/vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe) | Windows `System32` | `winget` / `Setup-VIctory.cmd -InstallBuildTools` |
+| **Rustup + VS 2022 C++ Build Tools + Windows SDK** | **YES** *(to build from source)* | [rustup.rs](https://rustup.rs/) + Microsoft `winget` | System toolchain | `Setup-VIctory.cmd -InstallBuildTools` |
+| **NVIDIA Streamline / DLSS SDK `v2.14.16`** (~70 MB) | Optional *(RTX DLSS SR + Reflex)* | `github.com/NVIDIA-RTX/Streamline` | `nvidia-sdk\Streamline\bin\x64\*.dll` | `.\Get-NVIDIA-DLSS.cmd` |
+| **AMD FidelityFX SDK `v2.4.0`** (~30 MB) | Optional *(FSR 3 Frame Gen 2x on RTX/AMD/Intel)* | `github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` | `amd-sdk\FidelityFX\bin\*.dll` | `.\Get-AMD-FidelityFX.cmd` |
+
+> **Important about Agility SDK:** `victory.exe` exports `D3D12SDKVersion = 620` and `D3D12SDKPath = ".\D3D12\"`. You **must** use stable **`1.620.2` (x64)** — older versions (`1.614`–`1.619`), wrong architecture, or `1.7xx-preview` without Developer Mode fail with **`0x887E0003`**. `Setup-VIctory.cmd` and `Get-Agility-SDK.cmd` download and version-verify `1.620.2` automatically.
+
+### Method 1: One-Click Setup (Recommended)
 
 ```powershell
-$env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-.\Play-VIctory.cmd pareto-residency
+git clone https://github.com/ToLIManl/VIctory-Hydra.git
+cd VIctory-Hydra
+
+# Checks VC++/Git/Rust/MSVC, downloads Agility SDK 1.620.2 + NVIDIA DLSS + AMD FSR 3 FG,
+# builds target\release\victory.exe, stages D3D12Core.dll, and runs `victory.exe probe`:
+.\Setup-VIctory.cmd
 ```
 
-The launcher selects Series S and the RTX-tested residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
-
-To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The same launcher finds `target\release\victory.exe`. The sections below describe the upstream AMD fork and its separate launcher.
-
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
-This one is about **speed on AMD RDNA 3**: the world at 30 frames a second on
-one PC, without giving up the picture. It is not there yet.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
-
-## Where it stands (2026-11-25)
-
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, 1440p, the Series X profile.
-
-| | |
-|---|---|
-| Menus, videos, loading screens | 30 fps |
-| Prologue, indoors | 50-75 ms a frame (13-20 fps) |
-| First mission with the boat | 46-53 ms (19-22 fps) |
-| Street chase with many cars and people | 100-165 ms (6-10 fps), single frames far longer |
-| Outdoors on foot, the camp | 60-90 ms |
-| Flying | 42-57 ms |
-| Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
-
-It started at 280 ms a frame in the same scenes two days earlier.
-
-What is known to be wrong:
-
-- Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run with a new driver or a new build stutters while the driver makes
-  pipelines (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
+If this is a fresh Windows machine without Rust / Git / Visual Studio C++ Build Tools, pass `-InstallBuildTools` (uses `winget`):
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
+.\Setup-VIctory.cmd -InstallBuildTools
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+Useful optional flags for `Setup-VIctory.cmd`:
+- `-SkipNvidia` — skip NVIDIA Streamline/DLSS download (e.g. on AMD/Intel GPUs)
+- `-SkipAmd` — skip AMD FidelityFX FSR 3 FG download
+- `-Diag` — also compile the diagnostics build (`target\diag\victory.exe`) for frame capture/replay and `GPU_PASS_PROF`
+- `-SkipBuild` — only download/verify SDK DLLs and run `probe`
 
-Before the first run, ahead of time (both can be stopped and go on later):
+### Method 2: Step-by-Step Manual Setup
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+# 1. Install Windows build prerequisites (if not installed yet):
+winget install Microsoft.VCRedist.2015+.x64
+winget install Git.Git
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
+# 2. Clone and fetch all required/optional runtime SDKs:
+git clone https://github.com/ToLIManl/VIctory-Hydra.git
+cd VIctory-Hydra
+.\Get-Agility-SDK.cmd       # REQUIRED: DirectX 12 Agility SDK 1.620.2 (x64)
+.\Get-NVIDIA-DLSS.cmd       # Optional: NVIDIA Streamline/DLSS (RTX GPUs)
+.\Get-AMD-FidelityFX.cmd    # Optional: AMD FSR 3 Frame Generation 2x (RTX/AMD/Intel)
+
+# 3. Build Release (fastest, for playing) + mirror D3D12Core.dll:
+cargo build --release --locked -p victory
+.\Get-Agility-SDK.cmd
+
+# 4. Verify live D3D12 Agility SDK 1.620.2 + ID3D12Device13 on your GPU:
+.\target\release\victory.exe probe
 ```
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+---
 
-## What is different here
+## Launching & Warming Shaders
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+### 1. Point to Your Local Game Dump
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+Set `VICTORY_GAME_DIR` to the folder containing your `game_scarlett_master.exe` (or place the repo next to a sibling `..\Game\` folder):
 
-## Credits
+```powershell
+$env:VICTORY_GAME_DIR = "D:\Games\MyDump"
+```
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (`codec_d`): the
-  Windows `pareto-residency` fork this repository directly builds upon.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
-  upstream AMD RDNA 3 performance fork (`VICTORY_THIN`, async submit, copy-queue
-  uploads, relay/land).
-- **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**
-  (`RAZDA4A XEN`): `CardCpu::Cpu` host-heap backing, async `victory-sweep` /
-  `victory-bury` threads, `VirtualAlloc(MEM_RESET)` physical page discard,
-  `VICTORY_SEND_SPARE_MB`, `VICTORY_WINDOW_IDLE_MS`, `shared_twin_scratch`, and
-  upstream `#2462` descriptor fix.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**
-  (`Hyphen`): the fork this family started from, and the people whose pull
-  requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+### 2. Launch
+
+```powershell
+# Recommended Stage 14 unified preset (1080p, DLSS Balanced E + FSR 3 FG 2x if SDKs fetched,
+# Enhanced Barriers, Scoped Sync, VRS soft, DXIL 4031, RAGE 9 LOD/Cull + F1 live settings menu):
+.\Play-VIctory.cmd
+
+# 4 GB / low-VRAM preset:
+.\Play-VIctory-4GB.cmd
+```
+
+Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` / `1024`), LOD scale, small-object culling, vehicle LOD bias, DLSS mode/preset, and FSR 3 Frame Gen live.
+
+### 3. Pre-Compile Shaders & Pipelines (Recommended After Updates)
+
+```powershell
+.\Warm-Shaders.cmd
+```
+
+Uses `victory warm --used --jobs 6` with matching `VICTORY_SHADER_OPT=4031` + `VICTORY_LDS_ANALYZE=1`. Progress is saved incrementally (`warm-done.txt`), so you can stop (`Ctrl+C`) and resume anytime.
+
+---
+
+## Automated Benchmarking & Frame Replay
+
+Use [tools/bench-gta6.ps1](tools/bench-gta6.ps1) to measure changes objectively:
+
+```powershell
+# Timed release benchmark (22s of world frames after 6s warmup)
+.\tools\bench-gta6.ps1 -Mode live -WorldS 22 -Tag baseline
+
+# Diagnostics run with screenshots & per-pass GPU timestamps
+.\tools\bench-gta6.ps1 -Mode live -Diag -Screenshot -Tag diag1 -ExtraEnv "VICTORY_GPU_PASS_PROF=60"
+
+# Live in-world A/B test of runtime flags
+.\tools\bench-gta6.ps1 -Mode ab -PhaseS 10 -AbSwitches "VICTORY_VRS=off,VICTORY_VRS=soft" -Tag ab-vrs
+
+# Capture a single world frame and replay it offline in seconds
+.\tools\bench-gta6.ps1 -Mode record -Tag capture1
+.\tools\bench-gta6.ps1 -Mode replay
+```
+
+---
+
+## Repository Hygiene & Asset Policy
+
+Install the pre-commit hook before contributing:
+
+```powershell
+cargo xtask install-hooks
+cargo xtask policy
+```
+
+For maintainers publishing updates, [tools/push-update.ps1](tools/push-update.ps1) runs `cargo xtask policy` and scans all tracked files for accidental local-path leaks before committing.
+
+---
+
+## Credits & Upstream Projects
+
+This project stands on the shoulders of the entire VIctory / PortWatch community:
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak & contributors) — original loader, HLE services, D3D12 backend, and shader recompiler.
+- **cool_fox / CGBJ** (codec-d & DoubleGhosty) — Pareto residency architecture, NVIDIA stability baseline, and core continuation.
+- **Neptune_VI** — shader lowering upgrades (`one_mode_per_register`, `whole_sections`, LDS atomic workarounds, reflection ambient pass, coalescing & replay refinements).
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — thin-list recording, async submission, relay/landing pipeline, frame recorder/replay, and diagnostic tooling.
+- **AvatarManz (`VIctory-7900XTX`)** — multithreaded recording, framerate pacing unlock, and renderer ports.
+- **Vice-Tay**, **Kelvaroq**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)**, **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**, **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **Geckomacabre**, **cxy0072019-sketch**, and **romainhedouin** — shader compiler passes, ambient lighting, texture readback, write-guard optimizations, and D3D12 fixes.
+
+---
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+Licensed under **GPL-3.0-or-later**, matching upstream VIctory. See [LICENSE](LICENSE) and [docs/asset-policy.md](docs/asset-policy.md).

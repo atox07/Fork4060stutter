@@ -36,6 +36,240 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+fn apply_menu_settings() {
+    use std::path::PathBuf;
+
+    // Automated benchmarks stay isolated from interactive F1 settings.
+    if std::env::var_os("VICTORY_BENCH_WORLD_S").is_some() {
+        return;
+    }
+
+    let path = std::env::var_os("VICTORY_MENU_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("victory-settings.txt")))
+        });
+    let Some(path) = path else { return };
+    // SAFETY: single-threaded startup before any worker threads are spawned.
+    unsafe {
+        if std::env::var_os("VICTORY_MENU_FILE").is_none() {
+            std::env::set_var("VICTORY_MENU_FILE", &path);
+        }
+    }
+
+    let mut saved: Vec<(String, String)> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.starts_with("VICTORY_") {
+                    saved.push((k.to_owned(), v.to_owned()));
+                }
+            }
+        }
+        if !saved.is_empty() {
+            println!("settings       loaded {} override(s) from {}", saved.len(), path.display());
+        }
+    }
+
+    let find_saved = |key: &str| {
+        saved
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+
+    // Apply direct layer switches first.
+    // SAFETY: single-threaded startup.
+    unsafe {
+        for (k, v) in &saved {
+            if k.starts_with("VICTORY_MENU_") {
+                continue;
+            }
+            if v.is_empty() {
+                std::env::remove_var(k);
+            } else {
+                std::env::set_var(k, v);
+            }
+        }
+
+        if let Some(dlss) = find_saved("VICTORY_MENU_DLSS") {
+            match dlss.to_ascii_lowercase().as_str() {
+                "off" => {
+                    std::env::set_var("VICTORY_DLSS", "0");
+                }
+                mode @ ("quality" | "balanced" | "performance" | "ultraperformance" | "dlaa") => {
+                    std::env::set_var("VICTORY_DLSS", "1");
+                    std::env::set_var("VICTORY_DLSS_MODE", mode);
+                }
+                _ => {}
+            }
+        }
+
+        let fg_type = find_saved("VICTORY_MENU_FG_TYPE").map(str::to_ascii_lowercase);
+        if let Some(kind) = fg_type.as_deref() {
+            match kind {
+                "fsr" => {
+                    std::env::set_var("VICTORY_FRAMEGEN", "0");
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
+                }
+                "dlss" => {
+                    std::env::set_var("VICTORY_FRAMEGEN", "1");
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "0");
+                }
+                "auto" => {
+                    std::env::set_var("VICTORY_FRAMEGEN", "1");
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(fg) = find_saved("VICTORY_MENU_FRAMEGEN") {
+            let n: u32 = fg.parse().unwrap_or(0);
+            std::env::set_var("VICTORY_FRAMEGEN_X", n.to_string());
+            if n == 0 {
+                // Keep FSR3 / DLSS FG ready so the F1 menu can switch it back on LIVE,
+                // and reclaim VRAM headroom for textures while FG is off (Opus B9: 88%).
+                if std::env::var_os("VICTORY_FSR_FRAMEGEN").is_none()
+                    && std::env::var_os("VICTORY_FIDELITYFX_DIR").is_some()
+                {
+                    std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
+                }
+                if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none() {
+                    std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", "88");
+                }
+            } else {
+                if fg_type.is_none() {
+                    if std::env::var_os("VICTORY_FIDELITYFX_DIR").is_some() {
+                        std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
+                    }
+                    if std::env::var_os("VICTORY_STREAMLINE_DIR").is_some() {
+                        std::env::set_var("VICTORY_FRAMEGEN", "1");
+                    }
+                }
+                if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none() {
+                    std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", "80");
+                }
+            }
+        }
+
+        if let Some(out) = find_saved("VICTORY_MENU_OUTPUT")
+            && !out.is_empty()
+        {
+            std::env::set_var("VICTORY_OUTPUT", out);
+        }
+
+        if let Some(fps) = find_saved("VICTORY_MENU_FPS") {
+            match fps {
+                "0" | "1000" => std::env::set_var("VICTORY_FRAME_INTERVAL_MS", "0"),
+                "30" => std::env::set_var("VICTORY_FRAME_INTERVAL_MS", "33.333"),
+                "60" => std::env::set_var("VICTORY_FRAME_INTERVAL_MS", "16.667"),
+                "120" => std::env::set_var("VICTORY_FRAME_INTERVAL_MS", "8.333"),
+                _ => {}
+            }
+        }
+
+        // Sync effective runtime values into VICTORY_MENU_* so F1 shows accurate active state.
+        let dlss_on = std::env::var("VICTORY_DLSS").is_ok_and(|v| v == "1");
+        let dlss_val = if dlss_on {
+            std::env::var("VICTORY_DLSS_MODE").unwrap_or_else(|_| "quality".to_owned())
+        } else {
+            "off".to_owned()
+        };
+        std::env::set_var("VICTORY_MENU_DLSS", dlss_val);
+
+        let fsr_on = std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v == "1");
+        let dlss_fg_on = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v == "1");
+        let fg_x = if fsr_on || dlss_fg_on {
+            std::env::var("VICTORY_FRAMEGEN_X").unwrap_or_else(|_| "2".to_owned())
+        } else {
+            "0".to_owned()
+        };
+        std::env::set_var("VICTORY_MENU_FRAMEGEN", fg_x);
+
+        let fg_kind = match (dlss_fg_on, fsr_on) {
+            (true, false) => "dlss",
+            (false, true) => "fsr",
+            _ => "auto",
+        };
+        std::env::set_var("VICTORY_MENU_FG_TYPE", fg_kind);
+
+        if let Ok(out) = std::env::var("VICTORY_OUTPUT") {
+            std::env::set_var("VICTORY_MENU_OUTPUT", out);
+        }
+        let fps_val = match std::env::var("VICTORY_FRAME_INTERVAL_MS").as_deref() {
+            Ok("0") => "0",
+            Ok(v) if v.starts_with("33") => "30",
+            Ok(v) if v.starts_with("16") => "60",
+            Ok(v) if v.starts_with("8.") => "120",
+            _ => "0",
+        };
+        std::env::set_var("VICTORY_MENU_FPS", fps_val);
+        if std::env::var_os("VICTORY_FPS_LINE").is_none() {
+            std::env::set_var("VICTORY_FPS_LINE", "1");
+        }
+        if std::env::var_os("VICTORY_PANEL").is_none() {
+            std::env::set_var("VICTORY_PANEL", "0");
+        }
+        if std::env::var_os("VICTORY_WATER_LIGHT").is_none() {
+            std::env::set_var("VICTORY_WATER_LIGHT", "0");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_SPECULAR").is_none() {
+            std::env::set_var("VICTORY_AMBIENT_SPECULAR", "0");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_SPECULAR_ALPHA").is_none() {
+            std::env::set_var("VICTORY_AMBIENT_SPECULAR_ALPHA", "0");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_ONCE").is_none() {
+            std::env::set_var("VICTORY_AMBIENT_ONCE", "0");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_AIR").is_none() {
+            std::env::set_var("VICTORY_AMBIENT_AIR", "0");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_REFLECT").is_none() {
+            let spec_on = std::env::var("VICTORY_AMBIENT_SPECULAR")
+                .ok()
+                .and_then(|v| v.split(',').next().and_then(|s| s.trim().parse::<f32>().ok()))
+                .is_some_and(|v| v > 0.0);
+            std::env::set_var("VICTORY_AMBIENT_REFLECT", if spec_on { "0" } else { "0.5" });
+        }
+        if std::env::var_os("VICTORY_GPU_DETILE").is_none() {
+            std::env::set_var("VICTORY_GPU_DETILE", "0");
+        }
+        if std::env::var_os("VICTORY_PIX").is_none() {
+            std::env::set_var("VICTORY_PIX", "0");
+        }
+        if std::env::var_os("VICTORY_PROF").is_none() {
+            std::env::set_var("VICTORY_PROF", "0");
+        }
+        if std::env::var_os("VICTORY_LOW_SHADOWS").is_none() {
+            std::env::set_var("VICTORY_LOW_SHADOWS", "0");
+        }
+        if std::env::var_os("VICTORY_LOW_VOLUMETRIC").is_none() {
+            std::env::set_var("VICTORY_LOW_VOLUMETRIC", "0");
+        }
+        if std::env::var_os("VICTORY_LOD_SCALE").is_none() {
+            std::env::set_var("VICTORY_LOD_SCALE", "0");
+        }
+        if std::env::var_os("VICTORY_SMALL_CULL").is_none() {
+            std::env::set_var("VICTORY_SMALL_CULL", "0");
+        }
+        if std::env::var_os("VICTORY_VEHICLE_LOD_BIAS").is_none() {
+            std::env::set_var("VICTORY_VEHICLE_LOD_BIAS", "0");
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -52,7 +286,40 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    apply_menu_settings();
     let cfg = victory_core::Config::load()?;
+    // DLSS Super Resolution & DLSS / AMD FSR 3 Frame Generation (`VICTORY_DLSS`,
+    // `VICTORY_FRAMEGEN`, `VICTORY_FSR_FRAMEGEN`): initialized before the host
+    // GPU and fails soft if DLLs or GPU features are missing.
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    asked.series_s = matches!(console, Console::SeriesS);
+    let available = victory_hle::streamline::init(&asked);
+    for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
+        println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    if asked.any() || asked.fsr_framegen {
+        println!(
+            "upscaling      DLSS {}, DLSS FG {}, FSR 3 FG {} (mode: {} scale {:.3})",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            if available.fsr_framegen { "on" } else if asked.fsr_framegen { "asked, not available" } else { "off" },
+            asked.mode.name(),
+            asked.mode.scale(),
+        );
+    }
+    if available.dlss || available.framegen || available.fsr_framegen {
+        // Ensure the title takes the FidelityFX upscaler path (7) so our
+        // interposer receives its upscale dispatches for DLSS SR and depth/MV
+        // inputs for frame generation, and match render scale to DLSS mode
+        // unless the user explicitly forced a custom render scale.
+        // SAFETY: single-threaded startup before title execution.
+        unsafe {
+            std::env::set_var("VICTORY_UPSCALER", "7");
+            if std::env::var_os("VICTORY_RENDER_SCALE").is_none() || available.dlss {
+                std::env::set_var("VICTORY_RENDER_SCALE", format!("{:.4}", asked.mode.scale()));
+            }
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -146,6 +413,11 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    let with_dlls = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -168,6 +440,54 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
+    // descriptor records tell the layer their slots.
+    #[cfg(windows)]
+    if execute && victory_hle::port_descriptors::on() {
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // marks are a static.
+        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+    }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it), plus verified RAGE 9 engine
+    // quality overrides (VICTORY_LOW_SHADOWS, VICTORY_LOW_VOLUMETRIC).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::resolution::apply_asked(image.base(), size);
+            victory_loader::engine::apply_asked(image.base(), size);
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -188,6 +508,12 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start Hydra Control local named pipe (`\\.\pipe\victory_hydra`) before
+    // loading host DLLs so `hydra_bridge.asi` can immediately register its game plane.
+    victory_gpu::hydra::start(image.base(), image.info().size_of_image as usize);
+    // Host DLLs named in `VICTORY_LOAD_DLLS` are notified about the mapped
+    // title before any title code runs (port of modpapi/scripthook-vi).
+    load_host_dlls(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -195,6 +521,77 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Exported C ABI registration hook for `hydra_bridge.asi` (linked via
+/// `/EXPORT:victory_hydra_register_game` in `apps/victory/build.rs`).
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_hydra_register_game(
+    api: *const victory_gpu::hydra::HydraGameApi,
+) -> i32 {
+    // SAFETY: forwarded from C ABI caller (`hydra_bridge.asi`).
+    unsafe { victory_gpu::hydra::register_game_api(api) }
+}
+
+/// `VICTORY_LOAD_DLLS=<path>;<path>` loads each host DLL and calls its
+/// `victory_on_title_mapped(&TitleInfo)` export, if present. Failures are
+/// logged and skipped; the title runs on (port of modpapi/scripthook-vi).
+#[cfg(windows)]
+fn load_host_dlls(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+    let Ok(list) = std::env::var("VICTORY_LOAD_DLLS") else {
+        return;
+    };
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    let exe_w: &'static [u16] = Vec::leak(wide(exe.as_os_str()));
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let path_w = wide(std::ffi::OsStr::new(path));
+        // SAFETY: NUL-terminated path; the module stays loaded for the run.
+        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        if module.is_null() {
+            eprintln!(
+                "VIctory: host dll {path}: not loaded ({})",
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        // SAFETY: NUL-terminated name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry.is_null() {
+            eprintln!("VIctory: host dll {path}: loaded, no victory_on_title_mapped export");
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: documented C-ABI export signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 =
+            unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        eprintln!("VIctory: host dll {path}: victory_on_title_mapped returned {rc}");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -205,6 +602,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -249,6 +647,46 @@ fn watch(base: usize, size: usize) {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_hle::frames_begun(),
+                timers.join(" | ")
+            );
         }
     });
 }
@@ -355,6 +793,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports and FidelityFX imports of DLLs loaded later too.
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                let resolver = victory_hle::modules::fidelityfx::Interpose { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

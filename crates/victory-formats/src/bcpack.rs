@@ -129,8 +129,8 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 16 + 16 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -222,10 +222,7 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1351,6 +1348,102 @@ mod tests {
     }
 
     #[test]
+    fn bc7_rotation_applies_only_to_modes_4_and_5() {
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
+        let tables_for = |ctrl: u16| {
+            let mut raw = tables();
+            raw[CTRL7_OFFSET..CTRL7_OFFSET + 2].copy_from_slice(&ctrl.to_le_bytes());
+            let t = Tables::parse(&raw).unwrap();
+            assert_eq!(t.ctrl7[0], ctrl);
+            t
+        };
+
+        let mut record = vec![0u8; 32];
+        for (i, &val) in [11, 23, 5, 19, 13, 29, 7, 17, 3, 25, 9, 21, 15, 31, 1, 12]
+            .iter()
+            .enumerate()
+        {
+            record[4 + i] = zigzag(val);
+        }
+        record[20] = zigzag(6);
+        record[21] = zigzag(14);
+
+        // Modes without a BC7 rotation field must ignore ctrl bits 4:3 instead of
+        // panicking on shift overflow (modes 0/1/3 with rot=1) or corrupting channels.
+        for (mode, subsets) in [(0u16, 3u16), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
+            let base_ctrl = (subsets << 6) | mode;
+            let base_tables = tables_for(base_ctrl);
+            let base_src = stream(&base_tables, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+            let mut want = [0u8; 16];
+            decode(7, &base_src, &mut want, &base_tables).unwrap();
+
+            for rot in 1..=3u16 {
+                let ctrl = base_ctrl | (rot << 3);
+                let t = tables_for(ctrl);
+                let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+                let mut got = [0u8; 16];
+                decode(7, &src, &mut got, &t).unwrap();
+                assert_eq!(got, want, "mode {mode} rot {rot}");
+                assert_eq!(
+                    bc7_precision(ctrl),
+                    bc7_precision(base_ctrl),
+                    "mode {mode} rot {rot}"
+                );
+            }
+        }
+
+        // Modes 4 and 5 do have a 2-bit rotation field: rotation swaps alpha with channel rot-1.
+        for (mode, base_bits) in [(4u16, [5u8, 5, 5, 6]), (5u16, [7u8, 7, 7, 8])] {
+            for rot in 1..=3usize {
+                let ctrl = (1 << 6) | ((rot as u16) << 3) | mode;
+                let mut expected_prec = base_bits;
+                expected_prec.swap(3, rot - 1);
+                assert_eq!(bc7_precision(ctrl), expected_prec, "mode {mode} rot {rot}");
+            }
+
+            // Decode mode 4/5 with rot=1 (swap R and A) and check the packed BC7 block.
+            let ctrl = (1 << 6) | (1 << 3) | mode;
+            let t = tables_for(ctrl);
+            let mut s = vec![0u8; 32];
+            s[4] = zigzag(0x21); // stored R0 (holds alpha precision after rot=1)
+            s[5] = zigzag(0x12); // stored R1
+            s[6] = zigzag(0x05); // stored G0
+            s[7] = zigzag(0x06); // stored G1
+            s[8] = zigzag(0x09); // stored B0
+            s[9] = zigzag(0x0a); // stored B1
+            s[10] = zigzag(0x0d); // stored A0 (holds color precision after rot=1)
+            s[11] = zigzag(0x0e); // stored A1
+            let src = stream(&t, &BC7_WIDTHS, 2, &[s]);
+            let mut dst = [0u8; 16];
+            decode(7, &src, &mut dst, &t).unwrap();
+
+            let color_bits = u32::from(base_bits[0]);
+            let alpha_bits = u32::from(base_bits[3]);
+            let mut w = Bits::default();
+            w.put(1 << mode, u32::from(mode) + 1);
+            w.put(1, 2); // rotation = 1
+            if mode == 4 {
+                w.put(0, 1); // indexSelectionBit = 0
+            }
+            // Endpoint order after rot=1 swaps indices 3 and 0: [3 (R), 1 (G), 2 (B), 0 (A)].
+            for (v, n) in [
+                (0x0d, color_bits),
+                (0x0e, color_bits),
+                (0x05, color_bits),
+                (0x06, color_bits),
+                (0x09, color_bits),
+                (0x0a, color_bits),
+                (0x21, alpha_bits),
+                (0x12, alpha_bits),
+            ] {
+                w.put(v, n);
+            }
+            assert_eq!(dst, w.v.to_le_bytes(), "mode {mode} rot 1");
+        }
+    }
+
+    #[test]
     fn malformed_input_is_an_error() {
         let t = Tables::parse(&tables()).unwrap();
         let records: Vec<Vec<u8>> = (0..64u8)
@@ -1597,21 +1690,173 @@ mod tests {
             let want = std::fs::read(path.with_extension("out")).unwrap();
             let mut got = vec![0u8; want.len()];
             decode(bc, &std::fs::read(&path).unwrap(), &mut got, &t).unwrap();
-            assert!(got == want, "{}", path.display());
+            if got != want {
+                let bsz = if matches!(bc, 1 | 4) { 8 } else { 16 };
+                let diff_at = got.iter().zip(&want).position(|(a, b)| a != b).unwrap();
+                let blk = diff_at / bsz;
+                panic!(
+                    "{}: first diff at byte {diff_at} (block {blk})\n  want: {:02x?}\n   got: {:02x?}",
+                    path.display(),
+                    &want[blk * bsz..(blk + 1) * bsz],
+                    &got[blk * bsz..(blk + 1) * bsz]
+                );
+            }
             n += 1;
         }
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// A dictionary entry stands in for a block the decoder made: pixel 0 is
+    /// the anchor (top bit clear) and set 1 has 0 index bits in all entries.
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+            let ok = ix.bits[1] == 0
+                && ix.ix[1][1..] == [0; 15]
+                && anchor.contains(&ix.ix[0][0]);
+            assert!(ok, "entry {k}: bits={:?} ix={:?}", ix.bits, ix.ix);
         }
+    }
+
+    /// Optional differential check against the PC reference `BCPack.dll` when
+    /// `VICTORY_GDKX_TOOLS_DIR` points to a local tools folder.
+    #[test]
+    #[cfg(windows)]
+    fn matches_pc_bcpack_dll_if_present() {
+        use std::ffi::{OsStr, c_void};
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let Some(dir) = std::env::var_os("VICTORY_GDKX_TOOLS_DIR") else {
+            return;
+        };
+        let dll_path = PathBuf::from(dir).join("BCPack.dll");
+        if !dll_path.is_file() {
+            return;
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+        type CompressFn = unsafe extern "C" fn(
+            usize,
+            *mut usize,
+            *mut u8,
+            usize,
+            *const u8,
+            usize,
+        ) -> i32;
+        type DecompressFn = unsafe extern "C" fn(usize, *mut u8, usize, *const u8, usize) -> i32;
+
+        let wide: Vec<u16> = OsStr::new(&dll_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated; symbol names are NUL-terminated C strings.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null(), "LoadLibraryW({}) failed", dll_path.display());
+        let compress: CompressFn = unsafe {
+            let p = GetProcAddress(module, c"BCPackCompress".as_ptr().cast());
+            assert!(!p.is_null(), "BCPackCompress missing");
+            std::mem::transmute(p)
+        };
+        let decompress: DecompressFn = unsafe {
+            let p = GetProcAddress(module, c"BCPackDecompress".as_ptr().cast());
+            assert!(!p.is_null(), "BCPackDecompress missing");
+            std::mem::transmute(p)
+        };
+
+        let tables = Tables::builtin().unwrap();
+
+        // Cover BC1, BC3, BC4, BC5, BC6H, and BC7 (including all 8 BC7 modes).
+        // Use correlated blocks so BCPackCompress achieves compression instead
+        // of returning E_FAIL on incompressible random noise, while still
+        // exercising both dictionary (i < 256) and history (i >= 256) refs.
+        for (bc, block_bytes, blocks) in [
+            (1u8, 8usize, 300usize),
+            (3, 16, 300),
+            (4, 8, 300),
+            (5, 16, 300),
+            (6, 16, 300),
+            (7, 16, 320),
+        ] {
+            let mut input = vec![0u8; blocks * block_bytes];
+            for (i, chunk) in input.chunks_exact_mut(block_bytes).enumerate() {
+                let g = ((i / 4) & 31) as u64;
+                let v = (i & 7) as u64;
+                if bc == 7 {
+                    let mode = ((i / 40) % 8) as u8;
+                    let mut w = Bits::default();
+                    w.put(1u64 << mode, u32::from(mode) + 1);
+                    let lo = (g << 4) | (g << 16) | (g << 28) | (v << 40);
+                    let hi = 0x0123_4567_89ab_cdefu64 ^ (v << 3);
+                    let rem = 128 - (u32::from(mode) + 1);
+                    let lo_bits = rem.min(64);
+                    w.put(lo, lo_bits);
+                    if rem > 64 {
+                        w.put(hi, rem - 64);
+                    }
+                    chunk.copy_from_slice(&w.v.to_le_bytes());
+                } else if bc == 6 {
+                    let (code, n) = BC6_CODE[1 + ((i / 22) % 14)];
+                    let mut w = Bits::default();
+                    w.put(code, n);
+                    let lo = (g << 2) | (g << 14) | (g << 26);
+                    let hi = 0x0101_2323_4545_6767u64 ^ (v << 4);
+                    let rem = 128 - n;
+                    w.put(lo, rem.min(64));
+                    if rem > 64 {
+                        w.put(hi, rem - 64);
+                    }
+                    chunk.copy_from_slice(&w.v.to_le_bytes());
+                } else {
+                    for (k, b) in chunk.iter_mut().enumerate() {
+                        *b = ((g as u8).wrapping_mul(5)).wrapping_add((k as u8).wrapping_mul(17))
+                            ^ (v as u8);
+                    }
+                }
+            }
+            let mut packed = vec![0u8; input.len() * 2 + 4096];
+            let mut packed_size = 0usize;
+            // SAFETY: valid buffers matching the documented BCPack.h contract.
+            let hr = unsafe {
+                compress(
+                    usize::from(bc),
+                    &mut packed_size,
+                    packed.as_mut_ptr(),
+                    packed.len(),
+                    input.as_ptr(),
+                    input.len(),
+                )
+            };
+            assert_eq!(hr, 0, "BCPackCompress(BC{bc}) failed: {hr:#x}");
+            packed.truncate(packed_size);
+
+            let mut ref_out = vec![0u8; input.len()];
+            // SAFETY: valid buffers matching BCPack.h.
+            let hr = unsafe {
+                decompress(
+                    usize::from(bc),
+                    ref_out.as_mut_ptr(),
+                    ref_out.len(),
+                    packed.as_ptr(),
+                    packed.len(),
+                )
+            };
+            assert_eq!(hr, 0, "BCPackDecompress(BC{bc}) failed: {hr:#x}");
+            assert_eq!(ref_out, input, "BCPack.dll round-trip mismatch on BC{bc}");
+
+            let mut ours = vec![0u8; input.len()];
+            decode(bc, &packed, &mut ours, &tables).unwrap();
+            assert_eq!(ours, ref_out, "victory-formats mismatch vs BCPack.dll on BC{bc}");
+        }
+
+        // SAFETY: loaded above.
+        unsafe { FreeLibrary(module) };
     }
 }

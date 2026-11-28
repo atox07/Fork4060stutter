@@ -70,7 +70,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, Instant::now()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -89,8 +89,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                            let refused = state.1;
+                            let crashed = state.2;
+                            let total = all.len();
+                            if count == total || count.is_multiple_of(25) || state.3.elapsed() >= Duration::from_secs(2) {
+                                state.3 = Instant::now();
+                                let elapsed = began.elapsed().as_secs_f64().max(0.001);
+                                let pct = count as f64 * 100.0 / total.max(1) as f64;
+                                let rate = count as f64 / elapsed;
+                                let eta = if rate > 0.0 { (total.saturating_sub(count)) as f64 / rate } else { 0.0 };
+                                println!(
+                                    "[{pct:5.1}%] {count}/{total} ({elapsed:.0}s, {rate:.1}/s, ETA ~{eta:.0}s, refused={refused}, bad={crashed})"
+                                );
+                                let _ = std::io::stdout().flush();
                             }
                             drop(state);
                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
@@ -111,7 +122,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(

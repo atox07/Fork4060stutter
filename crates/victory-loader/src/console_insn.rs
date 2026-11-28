@@ -379,11 +379,25 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
     let Some((what, len)) = decode::decode(code) else { return 0 };
+    // (Neptune) Lock-free fast path so emulated instructions never contend on `SEEN` across threads.
+    let kind: u32 = match what {
+        ConsoleOnly::Clwb => 0,
+        ConsoleOnly::Monitorx => 1,
+        ConsoleOnly::Mwaitx => 2,
+        ConsoleOnly::Clzero => 3,
+        ConsoleOnly::Ud2 => 4,
+        _ => 31,
+    };
+    static SEEN_ALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
-    if let Ok(mut seen) = SEEN.lock()
+    if (kind == 31 || SEEN_ALL.load(std::sync::atomic::Ordering::Relaxed) & (1 << kind) == 0)
+        && let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
     {
         seen.push(std::mem::discriminant(&what));
+        if kind != 31 {
+            SEEN_ALL.fetch_or(1 << kind, std::sync::atomic::Ordering::Relaxed);
+        }
         if what != ConsoleOnly::Ud2 {
             tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
         }

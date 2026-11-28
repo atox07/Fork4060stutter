@@ -20,6 +20,9 @@
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
+//! Persistent initialization producers are started at creation and finished
+//! before their first dispatch, outside that frame budget: a missed head
+//! blendshape mapping leaves subsequent head skinning without its inputs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -41,11 +44,17 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Report the first request that outlived its frame's compile budget.
+    reported_pending: AtomicBool,
+    /// Distinguishes work created during loading from first-use creation.
+    created_at: Instant,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// One-time data initialization must finish before its first dispatch.
+    required_initialization: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -56,7 +65,71 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
+/// This producer writes head mappings retained for the run. Losing its first
+/// dispatch leaves later skinning reading uninitialized data even after the
+/// compiler queue has drained.
+fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
+    named(shaders, b"CS_ComputeBlendshapeMappings")
+}
+
+fn bvh_only_skin(shaders: &[Arc<Shader>]) -> bool {
+    named(shaders, b"CSComputeSkinning") || named(shaders, b"CSGenerateHairVB")
+}
+
+fn bvh_only_trace(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| {
+        if s.stage != "compute" {
+            return false;
+        }
+        let has = |name: &[u8]| s.container.windows(name.len()).any(|w| w == name);
+        (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH"))
+            || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback"))
+            || has(b"CS_ScreenProbes_EvaluateRayRequests_RayBinning")
+            || has(b"CS_ScreenProbes_GenerateRayBins")
+            || has(b"CS_ScreenProbes_GenerateShaderBins")
+            || has(b"CS_IrradianceCache_Shade_")
+            || has(b"CS_IrradianceCache_ShadeSecondary_")
+            || has(b"CS_IrradianceCache_ShadeVerify_")
+            || has(b"CS_IrradianceCache_GenerateShaderBins")
+            || has(b"CS_IrradianceCache_ShadowTrace")
+    })
+}
+
+/// Shader hashes whose pipelines are left out in every build
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`). E.g. `02384a60fda6f2d0`
+/// (`CS_DefragHeap_ComputeRelocations`) and `731a39171b568298` (heat haze).
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
+/// Tiled water volume light (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`): 64-lane wave shaders that on 32-lane NVIDIA hosts
+/// produce dark blocks on open water and burn ~15-25 ms of GPU time/frame.
+/// Left out by default on 32-lane hosts; `VICTORY_WATER_LIGHT=1` re-enables them.
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+        && victory_shader::emit::host_settings()[0] == 32
+        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if water_light_left_out(shaders) {
+        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
+    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -81,25 +154,65 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    static SKIP_BVH_COPY: OnceLock<bool> = OnceLock::new();
-    let skip_bvh_copy = *SKIP_BVH_COPY.get_or_init(|| {
+    static SKIP_RT_SKIN: OnceLock<bool> = OnceLock::new();
+    let skip_skin = *SKIP_RT_SKIN.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
         if builder {
             return false;
         }
-        // Without BVH builder, CopyForBVHUpdate copies dynamic vertices into
-        // BVH arenas that nothing ever reads; skip unless VICTORY_BVH_COPY=1.
-        std::env::var_os("VICTORY_BVH_COPY").is_none_or(|v| v == "0")
+        // Opt-in only (`VICTORY_SKIP_RT_SKIN=1`): never drop character skinning/hair by default.
+        std::env::var_os("VICTORY_SKIP_RT_SKIN").is_some_and(|v| v == "1")
     });
-    if skip_bvh_copy && named(shaders, b"CopyForBVH") {
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n.is_power_of_two() {
-            tracing::warn!(skipped = n, "CopyForBVHUpdate pipeline left out (BVH builder off; VICTORY_BVH_COPY=1 to keep)");
+    if skip_skin && bvh_only_skin(shaders) {
+        return Some("BVH-only skinning skipped by VICTORY_SKIP_RT_SKIN=1");
+    }
+    static SKIP_RT_TRACE: OnceLock<bool> = OnceLock::new();
+    let skip_trace = *SKIP_RT_TRACE.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if builder {
+            return false;
         }
-        return Some("copies vertices for BVH update without BVH builder, left out");
+        // Opt-in only (`VICTORY_SKIP_RT_TRACE=1`).
+        std::env::var_os("VICTORY_SKIP_RT_TRACE").is_some_and(|v| v == "1")
+    });
+    if skip_trace && bvh_only_trace(shaders) {
+        return Some("BVH-only ray trace skipped by VICTORY_SKIP_RT_TRACE=1");
+    }
+    if denied(shaders) {
+        return Some("listed in VICTORY_DENY_PIPELINES / VICTORY_DENY_PIPELINES_FILE");
     }
     None
+}
+
+/// Optional explicit deny-list of 16-hex shader hashes (`VICTORY_DENY_PIPELINES`
+/// and/or `VICTORY_DENY_PIPELINES_FILE`), matching fxceless `f9e0371`.
+fn denied(shaders: &[Arc<Shader>]) -> bool {
+    static LIST: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let file = std::env::var_os("VICTORY_DENY_PIPELINES_FILE")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let list: std::collections::HashSet<String> = std::env::var("VICTORY_DENY_PIPELINES")
+            .unwrap_or_default()
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .chain(file.split(|c: char| !c.is_ascii_hexdigit()))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16)
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(
+                pipelines = list.len(),
+                "shaders whose pipelines are not built (VICTORY_DENY_PIPELINES / _FILE)"
+            );
+        }
+        list
+    });
+    !list.is_empty() && shaders.iter().any(|s| list.contains(&s.hash))
+}
+
+fn decoration_bake_pixel(s: &Shader) -> bool {
+    let has = |name: &[u8]| s.container.windows(name.len()).any(|w| w == name);
+    s.stage == "pixel" && (has(b"PS_DecorationBlend_") || has(b"PS_BakeDecorations_"))
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -115,6 +228,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            || decoration_bake_pixel(s)
     })
 }
 
@@ -132,7 +246,8 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        let required_initialization = required_initialization(&shaders);
+        let scene_input = required_initialization || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -140,6 +255,7 @@ impl Pending {
         Pending {
             screen,
             scene_input,
+            required_initialization,
             left_out,
             shaders,
             graphics,
@@ -148,6 +264,8 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            reported_pending: AtomicBool::new(false),
+            created_at: Instant::now(),
         }
     }
 
@@ -168,10 +286,15 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
+/// Why a pipeline has no host pipeline (diagnostics): why it was left out
+/// on purpose, else its shaders that do not translate, else "refused" or
+/// "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    // Left out on purpose: never made, so not "being made".
+    if let Some(why) = p.left_out {
+        return Some(why.to_owned());
+    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -244,12 +367,38 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    let first_use = !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed);
+    if first_use {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    let age_at_request = p.made.get().is_none().then(|| p.created_at.elapsed().as_millis() as u64);
+    if age_at_request.is_some() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.required_initialization {
+            // OnceLock waits for a worker already compiling this pipeline,
+            // or compiles it here if workers have not taken it yet. The
+            // ordinary shared frame budget cannot discard a one-time write.
+            p.make();
+        } else {
+            wait(p, crate::frame::current());
+        }
+    }
+    if p.made.get().is_none() && !p.reported_pending.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            pipeline = %p.key,
+            shaders = ?p.shaders,
+            screen = p.screen,
+            scene_input = p.scene_input,
+            age_at_request_ms = age_at_request.unwrap_or(0),
+            queued = WAITING.load(Ordering::Relaxed),
+            "requested pipeline still compiling after its wait budget; its draw or dispatch cannot run"
+        );
+    }
+    if first_use && p.required_initialization {
+        tracing::info!(frame = crate::frame::current(), shaders = ?p.shaders,
+            ready = p.made.get().is_some_and(|made| made.is_some()),
+            "persistent initialization pipeline resolved before its first dispatch");
     }
     p.made.get()?.as_ref()
 }
@@ -519,6 +668,7 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(victory_shader::emit::PIPELINE_STACK)
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
@@ -576,6 +726,55 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_producers_are_started_early_without_classifying_recurring_skinning() {
+        let pending = |stage: &'static str, text: &[u8]| {
+            // Real containers identify their stage. Keep the synthetic
+            // containers distinct too: the shader factory deduplicates bytes.
+            let data = [stage.as_bytes(), b":", text].concat();
+            Pending::new(vec![super::super::shader(stage, &data)], None)
+        };
+        let name = b"CS_ComputeBlendshapeMappings";
+        let p = pending("compute", name);
+        assert!(p.required_initialization && p.scene_input && p.screen);
+        assert!(!pending("pixel", name).required_initialization);
+        assert!(!pending("compute", b"CS_PedStandardSkinning_0").required_initialization);
+    }
+
+    #[test]
+    fn first_initialization_dispatch_waits_for_the_compiler_past_the_frame_budget() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.required_initialization = true;
+        // A worker has already claimed this pipeline, but its driver compile
+        // has not finished. No real GPU or proprietary shader is needed.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+        let entered = std::sync::Barrier::new(2);
+        let (release, gate) = std::sync::mpsc::channel();
+        let (returned, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = p.clone();
+            let worker_entered = &entered;
+            scope.spawn(move || {
+                worker.made.get_or_init(|| {
+                    worker_entered.wait();
+                    gate.recv().unwrap();
+                    None
+                });
+            });
+            entered.wait();
+            scope.spawn(|| returned.send(ready(&p).is_some()).unwrap());
+            // The default frame budget is 500 ms. The dispatch must still
+            // be waiting after that budget, rather than returning pending.
+            let early = result.recv_timeout(Duration::from_millis(650));
+            release.send(()).unwrap();
+            assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(!result.recv_timeout(Duration::from_secs(10)).unwrap());
+        });
+        assert!(p.made.get().is_some());
+        assert!(!p.reported_pending.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -677,5 +876,50 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn stage5_bvh_skinning_trace_and_bake_predicates() {
+        let shader = |stage: &'static str, name: &[u8]| {
+            vec![Arc::new(Shader {
+                stage,
+                hash: String::new(),
+                container: name.to_vec(),
+                hair: false,
+                ambient: None,
+                native_wave64: false,
+                translated: OnceLock::new(),
+            })]
+        };
+        // BVH-only skinning matches dead work, never picture skinning.
+        assert!(bvh_only_skin(&shader("compute", b"CSComputeSkinningRigidVelocity_1c34db0a_Wrapped")));
+        assert!(bvh_only_skin(&shader("compute", b"CSGenerateHairVB_00112233_Wrapped")));
+        assert!(!bvh_only_skin(&shader("compute", b"CS_PedStandardSkinning_3_00aa11bb_Wrapped")));
+        assert!(!bvh_only_skin(&shader("compute", b"CS_PosOnlyLodSkinning_foo")));
+        assert!(!bvh_only_skin(&shader("compute", b"computeclothSkinning")));
+
+        // BVH-only ray traces & ray/shader binning match, never Voxels/Fallback or screen-space GI forms.
+        assert!(bvh_only_trace(&shader("compute", b"CS_ScreenProbes_TraceRays_BVH_Wrapped")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_RaytraceVBuffer_Primary")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_ScreenProbes_EvaluateRayRequests_RayBinning_19e9e6fd")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_ScreenProbes_GenerateRayBins_66d8f8f6")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_ScreenProbes_GenerateShaderBins_f54cc70b")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_IrradianceCache_Shade_823aad37_Wrapped")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_IrradianceCache_ShadeSecondary_be14e72d")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_IrradianceCache_ShadeVerify_5a51983c")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_IrradianceCache_GenerateShaderBins_52e4d3db")));
+        assert!(bvh_only_trace(&shader("compute", b"CS_IrradianceCache_ShadowTrace_WithFar")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_ScreenProbes_TraceRays_Voxels")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_ScreenProbes_TraceRays_Fallback")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_RaytraceVBuffer_Voxels_RayBinning")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_ScreenProbes_TemporalResolve_ReflectiveCaustics")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_ScreenProbes_ResolveGBuffer_75aa1158")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_IrradianceCache_ShadeCopy_655606bd")));
+        assert!(!bvh_only_trace(&shader("compute", b"CS_GenerateShaderBins_Tiled_f41afb81")));
+
+        // All decoration/face bake permutations match scene_input eagerly.
+        assert!(scene_input(&shader("pixel", b"PS_DecorationBlend_0011")));
+        assert!(scene_input(&shader("pixel", b"PS_BakeDecorations_skin")));
+        assert!(!scene_input(&shader("compute", b"PS_DecorationBlend_0011")));
     }
 }

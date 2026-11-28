@@ -93,13 +93,17 @@ fn ask(what: &str, from: u32) {
 }
 
 /// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; VIctory-NVIDIA 80c70b71, PR #22).
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
+/// the title runs): above normal, ahead of the title's threads and of the
+/// threads that translate lists. They are the threads that spread its work
+/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
+/// records and the one that passes over the heap's views beside the lists.
 fn helpers_raised() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_none_or(|v| v != "0"))
+    crate::toggled!("VICTORY_HELPER_PRIORITY")
 }
 
-/// A helper's priority ([`helpers_raised`]).
+/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
     applied: Option<bool>,
 }
