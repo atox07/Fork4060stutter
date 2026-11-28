@@ -32,7 +32,7 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    len <= SHORT && at % 4 == 0 && len % 4 == 0
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -119,8 +119,18 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Configurable via `VICTORY_SEND_SPARE_MB` (ported from RAZDA4A-XEN).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb << 20;
+        }
+        if on_card() { 256 << 20 } else { 768 << 20 }
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -200,16 +210,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
-        let mut words = 0usize;
-        for &(a, b) in ranges {
-            let len = b - a;
-            if short(&(a, b)) {
-                words += len / 4;
-            } else {
-                runs.push((a, at, len));
-                at += (len as u64).next_multiple_of(16);
-            }
+        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+            runs.push((a, at, b - a));
+            at += ((b - a) as u64).next_multiple_of(16);
         }
+        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }

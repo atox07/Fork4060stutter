@@ -250,7 +250,6 @@ impl Pool {
     }
 
     fn help(&self) {
-        // (The thread that calls `each` waits for this one's share.)
         let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
@@ -572,7 +571,6 @@ pub(crate) unsafe fn piece(
 ///
 /// # Safety
 /// [`piece`]'s.
-#[allow(clippy::too_many_arguments)]
 unsafe fn piece_at(
     title: usize,
     now: *const u8,

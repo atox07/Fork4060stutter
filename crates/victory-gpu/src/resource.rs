@@ -101,15 +101,70 @@ pub(crate) struct ResourceDesc {
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
-    fn levels_from(&self, base: u32) -> ResourceDesc {
+    fn from_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
-        if base > 0 {
+        if base > 0 && d.mip_levels > 0 {
+            let base = base.min(u32::from(d.mip_levels - 1));
             d.width = (d.width >> base).max(1);
             d.height = (d.height >> base).max(1);
             d.mip_levels -= base as u16;
         }
         d
     }
+}
+
+/// Whether `format` is a BC1–BC7 block-compressed texture (world/material/ped
+/// textures; excludes uncompressed UI/HUD/loading/font/LUT surfaces).
+#[cfg(windows)]
+pub(crate) fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is a BC4 or BC5 auxiliary material map (normal, roughness,
+/// AO, mask — never primary RGB albedo/UI).
+#[cfg(windows)]
+pub(crate) fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
+/// Whether a texture may be placed at 4 KiB (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`).
+/// Avoids GTX 1650 `nvwgf2umx` faults on `GetResourceAllocationInfo(Alignment=4096)`
+/// (ported from ad3lre/victory-nvidia-8gb a1f6fc88).
+#[cfg(windows)]
+pub(crate) fn small_placement(
+    texture_2d: bool,
+    width: u64,
+    height: u32,
+    layers: u16,
+    samples: u32,
+    format: u32,
+    render_or_depth: bool,
+) -> bool {
+    if !texture_2d || render_or_depth || samples != 1 || layers != 1 || width == 0 || height == 0 {
+        return false;
+    }
+    let Some((bytes, block)) = element(format) else {
+        return false;
+    };
+    if bytes == 0 || block == 0 {
+        return false;
+    }
+    let mut size_x = width;
+    let mut size_y = u64::from(height);
+    let bits = bytes.saturating_mul(8);
+    if block > 1 {
+        size_x = size_x.div_ceil(block);
+        size_y = size_y.div_ceil(block);
+    }
+    let (tile_x, tile_y): (u64, u64) = match bits {
+        8 => (64, 64),
+        16 => (64, 32),
+        32 => (32, 32),
+        64 => (32, 16),
+        128 => (16, 16),
+        _ => return false,
+    };
+    size_x.div_ceil(tile_x).saturating_mul(size_y.div_ceil(tile_y)) <= 16
 }
 
 #[repr(C)]
@@ -121,9 +176,6 @@ pub(crate) struct AllocationInfo {
 
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
-// normal_placed (descriptor.rs) clears the padding words on either side of these spans.
-const _: () = assert!(std::mem::offset_of!(ResourceDesc, alignment) == 8);
-const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
@@ -436,6 +488,31 @@ pub(crate) fn twin_plane_resource<'a>(
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
+/// Shared scratch buffers for depth-stencil twin copies, one per power-of-two
+/// size class (upstream #2162 / RAZDA4A-XEN 76b58130): avoids allocating a
+/// dedicated VRAM copy buffer for each of the 35+ depth twins. Safe because
+/// every twin copy starts in `COMMON` and returns to `COMMON` on the direct queue.
+#[cfg(windows)]
+fn shared_twin_scratch(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    struct Pool(Vec<(u64, ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Pool {}
+    static SCRATCH: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool(Vec::new()));
+    let class = size.max(1 << 16).next_power_of_two();
+    let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, buffer)) = pool.0.iter().find(|(c, _)| *c == class) {
+        return Some(buffer.clone());
+    }
+    let buffer = host.uav_buffer(class)?;
+    crate::host::name(&buffer, || format!("depth twin shared scratch {class:#x}"));
+    pool.0.push((class, buffer.clone()));
+    Some(buffer)
+}
+
 /// The colour twin for a texture described by `desc` whose host copy is
 /// `depth`, if the title asks for depth and unordered access both and the
 /// host can copy between the two: the same size, mips and slices in the
@@ -537,7 +614,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
+        let Some(buffer) = shared_twin_scratch(host, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -629,84 +706,6 @@ pub(crate) fn family(format: u32) -> u32 {
 
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
-
-/// Views made in another format than their typed host texture's, since the
-/// start ([`note_cast`]).
-pub(crate) static CAST_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Notes a `kind` of view ("render target", "shader resource", ...) whose
-/// title format `view` is not its typed host texture's `own`: D3D12 has
-/// such a view read or write in the texture's format (shader views are
-/// given it, `descriptor::host::fits`) or leaves it to the driver (render
-/// targets), so an sRGB view of UNORM memory loses its conversion - linear
-/// light stored in 8 bits without it keeps few steps in the dark. Each pair
-/// is said once, with what the host allows of format casts.
-/// shortcut: instrumentation for the posterised colours on NVIDIA
-/// (2026-11-26); typeless host textures and the same format pass silently.
-#[cfg(windows)]
-pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
-    if view == 0 || view == own || target_format(view) == own {
-        return;
-    }
-    let typeless = family(own) == own && family(own + 1) == own;
-    if typeless {
-        return;
-    }
-    CAST_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(&'static str, u32, u32)>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 128 && seen.insert((kind, own, view)) {
-        let (fully_typed, relaxed) = casting_support();
-        tracing::info!(
-            kind,
-            texture_format = own,
-            view_format = view,
-            same_family = family(own) == family(view),
-            srgb_pair = SRGB.iter().any(|&(s, l)| (s == view && l == own) || (s == own && l == view)),
-            host_casts_fully_typed = fully_typed,
-            host_relaxed_casts = relaxed,
-            "a view in another format than its typed host texture"
-        );
-    }
-}
-
-/// Whether the host may view a typed texture in another format of its
-/// family (`CastingFullyTypedFormatSupported`), and in castable formats
-/// named at creation (`RelaxedFormatCastingSupported`).
-#[cfg(windows)]
-pub(crate) fn casting_support() -> (bool, bool) {
-    use windows::Win32::Graphics::Direct3D12::*;
-    static SUPPORT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *SUPPORT.get_or_init(|| {
-        let Some(host) = crate::host::host() else {
-            return (false, false);
-        };
-        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-        // SAFETY: feature structures of their sizes.
-        let (a, b) = unsafe {
-            (
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS3,
-                    (&raw mut o3).cast(),
-                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() as u32,
-                ),
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS12,
-                    (&raw mut o12).cast(),
-                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-                ),
-            )
-        };
-        let support = (
-            a.is_ok() && o3.CastingFullyTypedFormatSupported.as_bool(),
-            b.is_ok() && o12.RelaxedFormatCastingSupported.as_bool(),
-        );
-        tracing::info!(fully_typed = support.0, relaxed = support.1, "host format casting");
-        support
-    })
-}
 
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
@@ -1307,11 +1306,6 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
-    /// When [`slot_evict`] last let its host copy go with its slots
-    /// (`crate::host::moment`; 0: not since it came back), and when a copy
-    /// made after that came back: not taken so again for [`PROTECT_MS`].
-    slot_evicted: std::sync::atomic::AtomicU64,
-    slot_returned: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1424,6 +1418,93 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
 /// one go on showing it until that is done).
+/// Cached VRAM usage percent (refreshed every ~250 ms) for dynamic pressure
+/// mip-cap step-down during heavy scene transitions.
+#[cfg(windows)]
+fn cached_vram_percent() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST_TENTH: AtomicU64 = AtomicU64::new(0);
+    static LAST_PCT: AtomicU64 = AtomicU64::new(0);
+    let slot = crate::host::coarse_ms() / 250 + 1;
+    if LAST_TENTH.load(Relaxed) == slot {
+        return LAST_PCT.load(Relaxed);
+    }
+    LAST_TENTH.store(slot, Relaxed);
+    let pct = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(0, |[budget, used, ..]| {
+            if budget == 0 { 0 } else { (u128::from(used) * 100 / u128::from(budget)) as u64 }
+        });
+    LAST_PCT.store(pct, Relaxed);
+    pct
+}
+
+/// Whether `VICTORY_TEXTURE_PRESSURE_CAP=1` dynamically halves the world BC
+/// texture cap when VRAM usage reaches >= 90% (prevents scene-transition stalls
+/// while keeping menus/loading screens 100% untouched).
+#[cfg(windows)]
+fn pressure_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRESSURE_CAP").is_some_and(|v| v != "0"))
+}
+
+/// Whether the 3D world's render targets are allocated (`>= 650 MiB`).
+/// Before the 3D world starts (title screen, menus, initial loading screens),
+/// this is `false` so NO textures (including 2048x1024 / 2048x2048 BC7 loading
+/// screen artwork) ever get mip-capped.
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // Menus and loading screens stay <= 250 MiB of render targets; the 3D
+    // intro/world starts above 350 MiB. Activating at 280 MiB keeps loading
+    // screens uncapped while preventing 1+ GiB of uncapped 2K/4K intro world
+    // textures from flooding 4 GB VRAM before the cap turns on.
+    targets >= (280 << 20)
+}
+
+/// Minimum mip level forced by `VICTORY_TEXTURE_MAX_DIM` / `VICTORY_TEXTURE_DROP_MIPS`
+/// for BC-compressed streamed 3D world textures only.
+/// Strictly skips:
+/// - everything before 3D world render targets exist (menus & loading screens),
+/// - non-BC formats (HUD, fonts, uncompressed UI/menus/loading screens),
+/// - non-power-of-two dimensions (e.g. 1920x1080 / 1280x720 / 3840x2160 loading
+///   screens, menu artwork, 16:9 UI banners),
+/// - short mip chains (< 4 mips, typical of UI/menu/splash cards; real streamed
+///   3D world materials have full mip chains).
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    if !world_targets_active()
+        || !is_bc_format(desc.format)
+        || desc.mip_levels < 4
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+    {
+        return 0;
+    }
+    let mut first = crate::texture::drop_mips();
+    let mut cap = match (
+        crate::texture::max_dim(),
+        if is_bc_aux_format(desc.format) { crate::texture::max_dim_aux() } else { None },
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if pressure_cap_on() && cached_vram_percent() >= 90 {
+        cap = cap.map(|c| (c / 2).max(128));
+    }
+    if let Some(cap) = cap {
+        let cap_mip = crate::texture::capped_first_mip(
+            desc.width.min(u64::from(u32::MAX)) as u32,
+            desc.height,
+            usize::from(desc.mip_levels),
+            cap,
+        ) as u32;
+        first = first.max(cap_mip);
+    }
+    first.min(u32::from(desc.mip_levels - 1))
+}
+
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1434,6 +1515,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let first = first.max(capped_world_mip(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1471,27 +1553,6 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title texture held alive by an owned reference ([`alias_of`]); the
-/// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
-/// f8fab6fb), as carried in CuteBooty/victory-8gb.
-#[cfg(windows)]
-pub(crate) struct Held(This);
-
-#[cfg(windows)]
-impl Held {
-    /// The texture the handle keeps alive.
-    pub(crate) fn get(&self) -> This {
-        self.0
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Held {
-    fn drop(&mut self) {
-        crate::object::release_boxed::<Resource>(self.0);
-    }
-}
-
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1520,29 +1581,8 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
-///
-/// The texture is pinned under the table's lock and handed back held: once
-/// the lock is let go the title can drop its last reference, and the
-/// caller's alias copy still needs it (use-after-free, or a copy from the
-/// next texture at the same address). One already being released is not
-/// returned. Fork PR #1336 (CwWwWwW, f8fab6fb).
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<Held> {
-    alias_with(this, |other| crate::object::add_ref_alive(other).then(|| Held(other))).flatten()
-}
-
-/// Whether [`alias_of`] would find a texture for `this`, for callers that
-/// only ask: nothing is pinned, so none of them can end up dropping the
-/// texture's last reference.
-#[cfg(windows)]
-pub(crate) fn is_aliased(this: This) -> bool {
-    alias_with(this, |_| ()).is_some()
-}
-
-/// The lookup behind [`alias_of`]: `found` runs on the texture while the
-/// table's lock is still held.
-#[cfg(windows)]
-fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
+pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1603,57 +1643,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
             );
         }
     }
-    // (Still under `targets`: a texture leaves the table before it is freed.)
-    same.then(|| found(other))
-}
-
-/// Says (once per kind of pair, at most 64 lines) that the texture the
-/// title placed at `address` ([`texture_at`]), `this`, lies inside the
-/// memory of a texture the host renders to or writes without starting
-/// where that texture starts. [`alias_of`] finds only a view at the very
-/// start; one placed further in (a level, a layer, a corner of an atlas) is
-/// filled from title memory, which the host's writes never reach: what
-/// lay there before (another texture's bytes) or zeros. Diagnostics for
-/// textures that read as noise or black where the title rendered them.
-#[cfg(windows)]
-fn placed_inside_target(address: u64, this: This) {
-    let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
-    };
-    let Some((start, other)) = hit else {
-        return;
-    };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
-        return;
-    };
-    if address >= start.saturating_add(size) {
-        return;
-    }
-    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let pair = [
-        r.desc.width as u32,
-        r.desc.height,
-        r.desc.format,
-        u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
-    ];
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.len() < 64 && said.insert(pair) {
-        tracing::warn!(
-            view = ?this,
-            texture = ?other,
-            offset = format_args!("{:#x}", address - start),
-            target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
-            "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
-        );
-    }
+    same.then_some(other)
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1755,17 +1745,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
+            let cap_mip = capped_world_mip(&r.desc);
+            let first = match wanted.min(viewed) {
+                u32::MAX => cap_mip,
+                f => f.max(cap_mip),
+            };
+            if first > 0 {
                 base = base_level(&r.desc, first);
             }
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
+            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1809,17 +1803,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
-        // Let go by `slot_evict` (`VICTORY_SLOT_EVICT=1`) and back: counted,
-        // and not taken so again for a while (memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0).
-        let evicted = r.host.slot_evicted.swap(0, Relaxed);
-        if evicted != 0 {
-            let now = crate::host::moment();
-            SLOT_EVICT[3].fetch_add(1, Relaxed);
-            SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
-            SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
-            r.host.slot_returned.store(now.max(1), Relaxed);
-        }
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -1862,18 +1845,22 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
+fn texture_budget_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20)
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_limit() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -1887,7 +1874,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+                < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1910,19 +1897,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
-///
-/// Once the world's targets are made (half of the reserve or more) and
-/// have not grown by 64 MiB for `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS`
-/// (20,000; 0: kept for the run, as before), nothing is kept: at 1440p the
-/// targets level off at 2.1-2.9 GB, and the rest of the 3,072 MB (990 MB
-/// at the first world frame, 160-640 MB in play) stayed reserved for
-/// targets that never came while thousands of textures waited for room
-/// (2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept
-/// for targets against a line of 9,527 MB). The reserve comes back when
-/// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1930,76 +1907,9 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
-    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let settle = *SETTLE.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
-    });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    // The targets' bytes at their last change of 64 MiB or more, and when
-    // they last grew by that much.
-    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = targets_seen(last, since, targets, now);
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
-}
-
-/// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
-/// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
-/// of 64 MiB lowers the record (so that growing back counts as growth), a
-/// growth of 64 MiB raises it and restarts the clock.
-#[cfg(any(windows, test))]
-fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
-    const STEP: u64 = 64 << 20;
-    if targets >= last.saturating_add(STEP) {
-        (targets, now)
-    } else if targets.saturating_add(STEP) <= last {
-        (targets, since)
-    } else {
-        (last, since)
-    }
-}
-
-/// What [`targets_room_kept`] keeps of `most`: what the targets do not
-/// hold yet, or nothing once they hold half of it or more and have not
-/// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
-#[cfg(any(windows, test))]
-fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
-    if settle > 0 && targets >= most / 2 && still_ms >= settle {
-        0
-    } else {
-        most.saturating_sub(targets)
-    }
-}
-
-/// What [`room`] weighs now, in MB, for the log: the card's budget, its
-/// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
-/// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
-/// weighs the textures' own bytes instead).
-#[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
-        return None;
-    }
-    let [budget, used, ..] = memory?;
-    Some(
-        [
-            budget,
-            used,
-            crate::pool::texture_room(),
-            crate::shadow::card_room_kept(),
-            targets_room_kept(),
-            room_line(budget),
-        ]
-        .map(|bytes| bytes >> 20),
-    )
+    most.saturating_sub(targets)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2027,10 +1937,8 @@ pub(crate) fn room_lately() -> bool {
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
-///
-/// Unless that switch is set the line is [`line_for`] the budget instead.
 #[cfg(windows)]
-pub(crate) fn room_percent() -> u64 {
+fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
@@ -2038,31 +1946,6 @@ pub(crate) fn room_percent() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(90, |percent| percent.clamp(50, 97))
     })
-}
-
-/// The line [`room`] weighs the card's use against, in bytes of a budget
-/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
-#[cfg(windows)]
-pub(crate) fn room_line(budget: u64) -> u64 {
-    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
-        budget / 100 * room_percent()
-    } else {
-        line_for(budget)
-    }
-}
-
-/// The budget less what is left free for the host's own needs that are
-/// made with no room test (render target bursts, buffer copies, upload
-/// buffers): 768 MiB or a twentieth of the budget, whichever is more; never
-/// under 90 % of it. A flat 90 % left 1,060 MB of a 10,600 MB budget unused
-/// while new textures waited (2026-11-26 16:52 run: "no room" at 9,526 to
-/// 9,881 MB weighed against 9,519 to 9,583); this gives about 290 MB of it
-/// to textures there, and keeps 90 % on cards of 7.5 GB or less.
-#[cfg(any(windows, test))]
-fn line_for(budget: u64) -> u64 {
-    budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2305,6 +2188,74 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// Whether placed render targets / UAVs whose backing title memory has been
+/// unmapped by the title and that have been idle with zero list/slot references
+/// may be reclaimed (`VICTORY_TARGET_SWEEP=1`; off by default).
+#[cfg(windows)]
+fn target_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TARGET_SWEEP").is_some_and(|v| v != "0");
+        if on {
+            tracing::warn!("dead unmapped render-target reclaim active (VICTORY_TARGET_SWEEP=1)");
+        }
+        on
+    })
+}
+
+/// Whether a concise release-mode VRAM/SHARED breakdown line is logged every
+/// 15 seconds (`VICTORY_VRAM_STATS=1`; off by default).
+#[cfg(windows)]
+fn vram_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_STATS").is_some_and(|v| v != "0"))
+}
+
+#[cfg(windows)]
+static TARGETS_SWEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn log_vram_stats(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !vram_stats_on() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Relaxed);
+    if now < last + 15_000
+        || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let [budget, used, _, shared] = memory.unwrap_or_default();
+    let filled_mb = KINDS[1].load(Relaxed) >> 20;
+    let total_tex_mb = HOST_TEXTURES[1].load(Relaxed) >> 20;
+    let targets_mb = total_tex_mb.saturating_sub(filled_mb);
+    let [pool_tex_mb, pool_free_mb, pool_stage_mb] = crate::pool::block_mib();
+    let card_buf_mb = crate::shadow::live_span_bytes() >> 20;
+    let card_before_mb = crate::shadow::card_before_bytes() >> 20;
+    let scratch_mb = crate::host::ALIVE[2].load(Relaxed) >> 20;
+    let swept_n = TARGETS_SWEPT[0].load(Relaxed);
+    let swept_mb = TARGETS_SWEPT[1].load(Relaxed) >> 20;
+    tracing::warn!(
+        vram_mb = used >> 20,
+        budget_mb = budget >> 20,
+        shared_mb = shared >> 20,
+        filled_tex_mb = filled_mb,
+        targets_mb,
+        pool_tex_mb,
+        pool_free_mb,
+        pool_stage_mb,
+        card_buf_mb,
+        card_before_mb,
+        scratch_mb,
+        targets_swept_n = swept_n,
+        targets_swept_mb = swept_mb,
+        "vram breakdown (VICTORY_VRAM_STATS=1)"
+    );
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2333,7 +2284,7 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2399,12 +2350,6 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
-                // Not used since: the looks pass it by (`used == 0`) until
-                // a use makes its copy again. Kept, it stayed idle and every
-                // look over the line sorted and locked it, finding nothing
-                // to let go: a look cost 3 ms after a minute and 14 ms after
-                // 30 (issue #12). The next use stamps it under this lock.
-                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
@@ -2422,17 +2367,74 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    // The table of textures is let go first: `slot_evict` takes it itself,
-    // and a lock taken twice by one thread waits for ever (upstream's patch
-    // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
-    // card passed its line).
-    drop(all);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
-    // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-    // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    slot_evict(memory, idle_ms, IDLE_FRAMES);
+    // Optional reclaim of dead placed render targets / UAVs whose backing title
+    // memory is already unmapped and that have zero list or descriptor-slot refs.
+    if target_sweep_on() {
+        let pressured = match memory {
+            Some([budget, used, ..]) if budget > 0 => u128::from(used) * 100 >= u128::from(budget) * 80,
+            _ => true,
+        };
+        if pressured {
+            let (mut rt_went, mut rt_bytes) = (0u64, 0u64);
+            for &at in all.iter() {
+                // SAFETY: `all` mutex is held, matching the texture sweep above.
+                let r = unsafe { &*(at as *const Resource) };
+                if fills(&r.desc) || !r.host.placed.load(Relaxed) {
+                    continue;
+                }
+                let used = r.host.used.load(Relaxed);
+                if used == 0
+                    || !crate::host::long_ago(used, 15_000, 30)
+                    || crate::texture::committed(r.data().cast_const(), 1)
+                {
+                    continue;
+                }
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, twin)| {
+                        let twin_idle = twin.as_ref().is_none_or(|t| {
+                            std::sync::Arc::strong_count(t) == 1
+                                && std::sync::Arc::strong_count(&t.colour) == 1
+                                && crate::host::references(&t.colour.texture) == 1
+                                && t.plane.as_ref().is_none_or(|p| {
+                                    std::sync::Arc::strong_count(p) == 1
+                                        && crate::host::references(&p.texture) == 1
+                                })
+                        });
+                        crate::host::long_ago(r.host.used.load(Relaxed), 15_000, 30)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                            && twin_idle
+                    });
+                    if idle { made.take() } else { None }
+                };
+                if let Some((host, twin)) = gone {
+                    let b = host.bytes
+                        + twin.as_ref().map_or(0, |t| {
+                            t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)
+                        });
+                    rt_went += 1;
+                    rt_bytes += b;
+                    crate::host::retire((host, twin));
+                }
+            }
+            if rt_went > 0 {
+                TARGETS_SWEPT[0].fetch_add(rt_went, Relaxed);
+                TARGETS_SWEPT[1].fetch_add(rt_bytes, Relaxed);
+                tracing::warn!(
+                    reclaimed = rt_went,
+                    mib = rt_bytes >> 20,
+                    total_mib = TARGETS_SWEPT[1].load(Relaxed) >> 20,
+                    "reclaimed dead unmapped render targets (VICTORY_TARGET_SWEEP=1)"
+                );
+            }
+        }
+    }
+    drop(all);
+    log_vram_stats(memory);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2441,242 +2443,6 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
-    }
-}
-
-// Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
-// patches 06 and 07 and the slot eviction of their base.
-
-/// Counts of [`slot_evict`]: textures let go though slots showed them,
-/// their bytes, slots put back to waiting, textures made again since, of
-/// them those back within [`FAST_BACK_MS`] (bad victims), the summed
-/// tenths of a second they were away, and attempts given up because a draw
-/// used the texture meanwhile.
-#[cfg(windows)]
-pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-/// [`slot_evict`] as of its last pass that looked at textures: whether it
-/// is evicting (between its two lines, on the way down); of the
-/// idle-looking textures (the last, their count), those it kept because a
-/// draw's table showed one of their slots within the idle time, and those
-/// it may not take because a slot shaders pick by index (or a dynamic one,
-/// or one no table showed lately) shows them.
-#[cfg(windows)]
-pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// A texture back within this time was a bad victim; one that came back
-/// is not a victim again for [`PROTECT_MS`].
-#[cfg(windows)]
-const FAST_BACK_MS: u64 = 2_000;
-#[cfg(windows)]
-const PROTECT_MS: u64 = 60_000;
-
-/// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
-/// copies of textures the title fills are let go although title slots a
-/// draw reads through a table show them. Two lines: eviction starts above
-/// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
-/// goes on, at most `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) a sweep,
-/// until the card is under `VICTORY_SLOT_EVICT_LOW_PERCENT` (the high one
-/// less 10, 40 to the high one less 1). The high one, the low one and the
-/// cap in bytes.
-#[cfg(windows)]
-fn slot_evict_settings() -> Option<(u64, u64, u64)> {
-    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
-        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
-            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
-            (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
-        })
-    })
-}
-
-/// How many bytes over `percent` of `budget` the card's `used` is.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn excess(budget: u64, used: u64, percent: u64) -> u64 {
-    used.saturating_sub(budget / 100 * percent)
-}
-
-/// What a [`slot_evict`] pass does, with the card's `used` bytes of
-/// `budget`: whether eviction is on from here (`evicting`: it was on after
-/// the last pass) and how many bytes to let go now. It starts once the card
-/// is over `high` percent, then lets go of the excess over `low` percent,
-/// at most `cap` a pass, until it is under `low`, and stops: the card does
-/// not sit on one line, freeing and making copies again every second.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
-    if !evicting && used <= budget / 100 * high {
-        return (false, 0);
-    }
-    match excess(budget, used, low) {
-        0 => (false, 0),
-        need => (true, need.min(cap)),
-    }
-}
-
-/// The latest frame of `ring` (frame, milliseconds, oldest first) at or
-/// before `at_ms`; `None` if the ring does not reach back that far.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option<u64> {
-    ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
-}
-
-/// The addresses of the oldest of `copies` (address, last use, bytes),
-/// sorted, whose bytes first cover `need`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
-    copies.sort_by_key(|&(_, used, _)| used);
-    let mut sum = 0u64;
-    let mut out: Vec<usize> = copies
-        .into_iter()
-        .take_while(|&(_, _, bytes)| {
-            let more = sum < need;
-            sum += bytes;
-            more
-        })
-        .map(|(at, ..)| at)
-        .collect();
-    out.sort_unstable();
-    out
-}
-
-/// With [`slot_evict_settings`], under pressure: lets go of idle host
-/// copies of textures the title fills that only title slots hold, the ones
-/// a draw reads through a table (`crate::descriptor::evictable_slots`).
-/// The sweep ([`let_go_idle`]) takes only copies nothing but their title
-/// texture holds, and a texture drawn through a table always has a slot
-/// that shows it.
-///
-/// The slots go back to waiting first (null views: nothing reads the
-/// resource through them any more; `crate::descriptor::evict_slots`), then
-/// the copy is taken under its lock if still idle and held by no list,
-/// and retired behind the running submissions; else the slots are made
-/// again before the next submission. A list holds a copy by `Arc`
-/// (`strong_count`): such a texture is never taken. A draw that reads the
-/// texture through a table makes the copy again from title memory, and its
-/// slot after the list ([`hosted`], `HostHeap::mirror_after`). A texture
-/// any of whose slots a draw's table showed after "idle time ago" is kept:
-/// a texture drawn through a table every frame never asks for its host
-/// copy again, so its last use says nothing of that, and only its slots'
-/// table stamps do. That frame is read from a ring of (frame, time) points
-/// kept at most one a second, two minutes of them. A texture that came
-/// back is not taken again for [`PROTECT_MS`].
-///
-/// shortcut: as the sweep's, a thread that took a view of the copy and has
-/// not yet recorded its use is protected by the idle time alone.
-/// Called by the sweep with the table of textures let go; holds it itself.
-#[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
-        return;
-    };
-    static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
-        std::sync::Mutex::new(std::collections::VecDeque::new());
-    let now_ms = crate::host::now_ms();
-    let frame = crate::frame::current();
-    let cutoff = {
-        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-        // (At most a point a second: the sweep runs at every submission.)
-        if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
-            ring.push_back((frame, now_ms));
-        }
-        while ring.len() > 120 {
-            ring.pop_front();
-        }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
-    };
-    static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
-    EVICTING.store(on, Relaxed);
-    SLOT_STATE[0].store(u64::from(on), Relaxed);
-    if need == 0 {
-        return;
-    }
-    // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
-    let Some(cutoff) = cutoff else {
-        return;
-    };
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
-    let all = textures();
-    let mut copies = Vec::new();
-    let mut raws = std::collections::HashMap::new();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        let back = r.host.slot_returned.load(Relaxed);
-        if back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
-            continue;
-        }
-        let stamp = r.host.used.load(Relaxed);
-        if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) {
-            continue;
-        }
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = made.as_ref()
-            && std::sync::Arc::strong_count(host) == 1
-        {
-            copies.push((at, stamp & 0xffff_ffff, host.bytes));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
-        }
-    }
-    if copies.is_empty() {
-        return;
-    }
-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
-    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
-    SLOT_STATE[2].store(blocked, Relaxed);
-    SLOT_STATE[1].store(kept, Relaxed);
-    copies.retain(|&(at, ..)| slots.contains_key(&at));
-    let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
-        // SAFETY: as above (the table is held).
-        let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
-        SLOT_EVICT[2].fetch_add(reset, Relaxed);
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
-            });
-            if idle {
-                // As the sweep lets a copy go (`let_go_idle`).
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                r.host.used.store(0, Relaxed);
-                r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        match gone {
-            Some((host, _)) => {
-                r.host.gone.store(true, Relaxed);
-                KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
-                SLOT_EVICT[0].fetch_add(1, Relaxed);
-                SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
-                n += 1;
-                bytes += host.bytes;
-                crate::host::retire(host);
-            }
-            None => {
-                // Used meanwhile: its slots are made again before the next
-                // submission.
-                SLOT_EVICT[6].fetch_add(1, Relaxed);
-                crate::descriptor::texture_made(at);
-            }
-        }
-    }
-    drop(all);
-    if n > 0 {
-        crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
 }
 
@@ -3076,7 +2842,7 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
-        crate::residency::allocation_error(e);
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -3116,7 +2882,6 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
-#[derive(Clone)]
 pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
 
 // SAFETY: the host texture is named only in queue calls, which any thread
@@ -3170,14 +2935,6 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
-}
-
-/// Whether resource `this` lies in memory the title mapped itself (made at
-/// an address): the only resource memory that can be unmapped while the
-/// resource lives. A committed resource's memory and a heap's are ours,
-/// allocated and zeroed whole when they were made.
-pub(crate) fn at_title_address(this: This) -> bool {
-    !this.is_null() && matches!(resource(this).backing, Backing::Address(_))
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -3244,8 +3001,6 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
-            slot_evicted: std::sync::atomic::AtomicU64::new(0),
-            slot_returned: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3495,20 +3250,15 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
-/// only: nothing outside `copystat` (itself diagnostics-only) consumes
-/// [`placed_filler_twins`], so a build without that feature carries
-/// neither this set nor its own mutex, nor the per-call tracking in
-/// [`texture_at`] that would otherwise take it on every placed-texture
-/// lookup, hit or not.
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds only
+/// (VIctory-NVIDIA 5b367589, PR #13).
 #[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
-/// filler was left out of the key ([`texture_at`]). Diagnostics builds
-/// only; see [`PLACED_RAW`].
+/// filler was left out of the key ([`texture_at`]).
 #[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3594,8 +3344,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Only the diagnostics-only filler-twins tracking below reads `raw`;
-    // the functional cache key is `key` alone.
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
@@ -3606,10 +3354,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`). Diagnostics builds only: without
-    // that feature this whole block -- its mutex, its set, and its O(seen
-    // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
+    // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -3648,7 +3393,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
-    placed_inside_target(address, out);
     resource(out)
         .host
         .placed
@@ -3870,67 +3614,6 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-    // GPL-3.0).
-
-    /// Between the lines nothing starts; over the high one eviction starts
-    /// and takes the excess over the low one, a capped step at a time, until
-    /// the card is under the low one.
-    #[test]
-    fn slot_eviction_starts_high_and_stops_low() {
-        let (budget, high, low, cap) = (1000, 85, 75, 50);
-        // Idle between the lines: nothing.
-        assert_eq!(slot_plan(false, budget, 800, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 850, high, low, cap), (false, 0));
-        // Over the high line: on, down toward the low one, capped.
-        assert_eq!(slot_plan(false, budget, 900, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(false, budget, 860, high, low, cap), (true, 50));
-        // On, between the lines: it goes on (the line it stops at is the low one).
-        assert_eq!(slot_plan(true, budget, 800, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(true, budget, 770, high, low, cap), (true, 20));
-        // Under the low line: off, and it stays off until the high one again.
-        assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
-    }
-
-    #[test]
-    fn the_frame_ring_says_the_frame_at_a_time_back() {
-        let ring: std::collections::VecDeque<(u64, u64)> = [(100, 1_000), (114, 2_000), (130, 3_000)].into();
-        assert_eq!(frame_at(&ring, 2_500), Some(114));
-        assert_eq!(frame_at(&ring, 3_000), Some(130));
-        assert_eq!(frame_at(&ring, 999), None, "the ring does not reach back that far");
-    }
-
-    /// The oldest copies go first, until their bytes cover the need; the
-    /// answer is sorted by address.
-    #[test]
-    fn the_oldest_copies_covering_the_need_go() {
-        let copies = vec![(0x300, 30, 10), (0x100, 10, 10), (0x200, 20, 10), (0x400, 40, 10)];
-        assert_eq!(oldest_covering(copies.clone(), 15), vec![0x100, 0x200]);
-        assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
-        assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
-        assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
-    }
-
-    /// A slot's table stamp is the frame plus one in 31 bits: "seen since
-    /// the cutoff" holds for a frame after it, also across the wrap, and
-    /// never for a slot never seen.
-    #[test]
-    fn a_slot_seen_by_a_table_after_the_cutoff_is_seen_since() {
-        use crate::descriptor::host::seen_since;
-        let stamp = |frame: u64| (frame as u32).wrapping_add(1) & 0x7fff_ffff;
-        assert!(seen_since(stamp(1_000), 900, 1_010));
-        assert!(!seen_since(stamp(900), 900, 1_010), "at the cutoff is not after it");
-        assert!(!seen_since(stamp(800), 900, 1_010));
-        assert!(!seen_since(0, 900, 1_010), "never seen");
-        // The read bit set: the same.
-        assert!(seen_since(stamp(1_000) | 1 << 31, 900, 1_010));
-        // Across the 31-bit wrap.
-        let top = (1u64 << 31) - 3;
-        assert!(seen_since(stamp(top + 5), top, top + 10));
-        assert!(!seen_since(stamp(top - 1), top, top + 10));
-    }
-
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
         // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
@@ -4000,30 +3683,6 @@ mod tests {
             S_OK
         );
         heap
-    }
-
-    /// Only a resource made at an address the title mapped can lose its
-    /// memory while it lives (`crate::texture::staged` asks only of those).
-    #[test]
-    fn only_resources_at_a_title_address_may_lose_their_memory() {
-        let null = std::ptr::null();
-        let committed = test_buffer(256);
-        assert!(!at_title_address(committed));
-        let heap = heap(KIB_64);
-        let mut placed = null;
-        assert_eq!(create_placed(null, heap, 0, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
-        assert!(!at_title_address(placed));
-        let title = vec![0u8; KIB_64 as usize];
-        let mut at = null;
-        assert_eq!(
-            create_at_address(null, title.as_ptr() as u64, &texture(64, 64, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut at),
-            S_OK
-        );
-        assert!(at_title_address(at));
-        assert!(!at_title_address(null));
-        for r in [committed, placed, at, heap] {
-            slot::<Release>(r, 0x10)(r);
-        }
     }
 
     #[test]
@@ -5198,45 +4857,6 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
-    /// The texture queue's line: the budget less 768 MiB or 5 %, never under
-    /// 90 % of it.
-    #[test]
-    fn room_line_follows_the_budget() {
-        const MIB: u64 = 1 << 20;
-        // 10,600 MB: 768 MiB free (92.8 %), not 1,060 MB.
-        assert_eq!(line_for(10_600 * MIB), 9_832 * MIB);
-        // 24 GB: 5 % free.
-        assert_eq!(line_for(24_000 * MIB), 22_800 * MIB);
-        // 6 GB: 90 % (768 MiB would be more than a tenth).
-        assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
-        assert_eq!(line_for(0), 0);
-    }
-
-    /// The room kept for render targets goes once the world's targets are
-    /// made and have stopped growing, and comes back when they grow again.
-    #[test]
-    fn room_for_targets_is_given_up_once_they_settle() {
-        const MIB: u64 = 1 << 20;
-        let most = 3072 * MIB;
-        // Before the world: kept, however long.
-        assert_eq!(targets_kept(most, 652 * MIB, 60_000, 20_000), 2420 * MIB);
-        // The world's first frames: still growing.
-        assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
-        // Settled: nothing kept.
-        assert_eq!(targets_kept(most, 2432 * MIB, 20_000, 20_000), 0);
-        // `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`: kept as before.
-        assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
-
-        // Growth of 64 MiB restarts the clock; less does not.
-        assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
-        assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
-        // A fall lowers the record without restarting it, so growing back
-        // counts as growth.
-        let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
-        assert_eq!((last, since), (1000 * MIB, 1_000));
-        assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
-    }
-
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -5268,46 +4888,5 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases
-    /// is held while the caller copies it: the title may let go of its own
-    /// reference between the lookup and the copy (or a recording thread
-    /// may), and the copy still needs it.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    #[test]
-    fn an_alias_source_is_held_after_the_title_releases_it() {
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let Some(_host) = crate::host::host() else {
-            return;
-        };
-        let null = std::ptr::null();
-        let mut source = null;
-        let mut view = null;
-        let source_desc = ResourceDesc {
-            flags: 4,
-            ..texture(4, 4, 42, 1)
-        };
-        assert_eq!(
-            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
-            S_OK
-        );
-        assert_eq!(
-            create_at_address(null, resource(source).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
-            S_OK
-        );
-        resource(view).host.placed.store(true, Relaxed);
-        assert!(is_aliased(view), "the lookup alone finds it too");
-        let held = alias_of(view).expect("an alias source");
-        assert_eq!(held.get(), source);
-        // The title lets go: the pin, not the title's reference, keeps the
-        // source (and the copy about to be made from it) alive.
-        resource_release(source);
-        assert!(host_resource(held.get()).is_some(), "a held source is still copyable");
-        assert!(textures().contains(&(source as usize)), "the held source is not freed");
-        drop(held);
-        assert!(!textures().contains(&(source as usize)), "the last reference frees it");
-        resource_release(view);
     }
 }

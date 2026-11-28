@@ -22,7 +22,6 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -37,9 +36,6 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    /// Timed out waiting on a previous frame; skip repeating per-frame waits
-    /// for slow non-screen pipelines while a worker finishes compiling them.
-    waited_out: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -60,51 +56,7 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
-/// Shader hashes whose pipelines are left out in every build
-/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; `VICTORY_SKIP_PIPELINES` does
-/// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
-/// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
-/// the card a frame in the first gameplay area (timing run, 2026-11-26).
-fn leave_out() -> &'static [String] {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        std::env::var("VICTORY_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
-    })
-}
-
-/// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
-/// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`, 4 and 7
-/// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
-/// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
-/// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks.
-/// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
-/// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
-/// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
-const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
-
-fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
-        && victory_shader::emit::host_settings()[0] == 32
-        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
-}
-
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in VICTORY_LEAVE_OUT, left out");
-    }
-    if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
-    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -118,17 +70,34 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
-    // The screen probes' ray activation runs without the structure builder
-    // too: left out, the probes kept stale values and surfaces lit mostly by
-    // them took a magenta or violet cast (papers on a wall, irises), at no
-    // frame-rate gain (bisected and measured by a tester, issue #2 of the
-    // public repository, 2026-11-27). `VICTORY_ACTIVATE_RAYS=0`: left out,
-    // as before.
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate =
-        *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
+    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if builder {
+            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
+        }
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
+    });
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
+    }
+    static SKIP_BVH_COPY: OnceLock<bool> = OnceLock::new();
+    let skip_bvh_copy = *SKIP_BVH_COPY.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if builder {
+            return false;
+        }
+        // Without BVH builder, CopyForBVHUpdate copies dynamic vertices into
+        // BVH arenas that nothing ever reads; skip unless VICTORY_BVH_COPY=1.
+        std::env::var_os("VICTORY_BVH_COPY").is_none_or(|v| v == "0")
+    });
+    if skip_bvh_copy && named(shaders, b"CopyForBVH") {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(skipped = n, "CopyForBVHUpdate pipeline left out (BVH builder off; VICTORY_BVH_COPY=1 to keep)");
+        }
+        return Some("copies vertices for BVH update without BVH builder, left out");
     }
     None
 }
@@ -176,7 +145,6 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            waited_out: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -188,25 +156,11 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.make_with(|| {
+        self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
-        });
-    }
-
-    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
-        self.made.get_or_init(|| {
-            // A failed translation must complete this queue entry and wake its waiters:
-            // a panic left `made` empty for ever and the worker thread gone with it.
-            match catch_unwind(AssertUnwindSafe(build)) {
-                Ok(pipeline) => pipeline,
-                Err(_) => {
-                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                    None
-                }
-            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -214,16 +168,10 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): left out on purpose
-/// ([`left_out`]), its shaders that do not translate, else "refused" or
-/// "being made"; `None` if it has one. (A pipeline left out is never made:
-/// it was counted as "being made" in every frame, some 630 indirect
-/// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
+/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+/// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    if let Some(why) = p.left_out {
-        return Some(format!("left out on purpose: {why}"));
-    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -283,15 +231,6 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// Draws and dispatches (direct and indirect) asked of a pipeline left out on
-/// purpose ([`left_out`]), since the last [`take_left_out`].
-static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
-
-/// See [`LEFT_OUT`] (for the frame line).
-pub(crate) fn take_left_out() -> u64 {
-    LEFT_OUT.swap(0, Ordering::Relaxed)
-}
-
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -301,7 +240,6 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
-        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -352,25 +290,10 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
-/// Whether a slow non-screen pipeline that timed out waiting once stops
-/// repeating per-frame waits on subsequent frames while its worker finishes
-/// (`VICTORY_PIPELINE_WAIT_ONCE=0`: wait on every frame, as before).
-fn wait_once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
-}
-
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
-        return;
-    }
     let budget = if screen { screen_budget() } else { wait_budget() };
-    wait_with_budget(p, frame, screen, budget);
-}
-
-fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
     if budget.is_zero() {
         return;
     }
@@ -404,9 +327,6 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    if !screen && p.made.get().is_none() {
-        p.waited_out.store(true, Ordering::Relaxed);
-    }
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -684,49 +604,6 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)));
     }
 
-    /// A panic inside a build must not take the worker thread with it, nor
-    /// leave the queue entry open for ever.
-    #[test]
-    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
-        let bad = Arc::new(Pending::new(Vec::new(), None));
-        let good = Arc::new(Pending::new(Vec::new(), None));
-        let failed = bad.clone();
-        let next = good.clone();
-        let worker = std::thread::spawn(move || {
-            failed.make_with(|| panic!("synthetic pipeline build panic"));
-            next.make_with(|| None);
-        });
-
-        worker.join().expect("the pipeline worker should survive");
-        assert!(matches!(bad.made.get(), Some(None)));
-        assert!(matches!(good.made.get(), Some(None)));
-
-        bad.make_with(|| panic!("the refused pipeline should stay complete"));
-        assert!(matches!(bad.made.get(), Some(None)));
-    }
-
-    /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
-    /// is never queued, so never made: it is counted as left out, and named so, not as
-    /// "being made" (some 630 indirect dispatches a frame were, in every gameplay frame).
-    #[test]
-    fn pipelines_left_out_are_counted_and_never_queued() {
-        let mut p = Pending::new(Vec::new(), None);
-        p.left_out = Some("shades ray-tracing hits without BVH, left out");
-        let p = Arc::new(p);
-        let before = LEFT_OUT.load(Ordering::Relaxed);
-        assert!(ready(&p).is_none());
-        assert!(ready(&p).is_none());
-        assert!(!now(&p));
-        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        assert!(p.made.get().is_none());
-        assert!(LEFT_OUT.load(Ordering::Relaxed) >= before + 2);
-        #[cfg(feature = "diagnostics")]
-        assert_eq!(
-            missing(&p).as_deref(),
-            Some("left out on purpose: shades ray-tracing hits without BVH, left out")
-        );
-    }
-
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
@@ -800,23 +677,5 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
-    }
-
-    #[test]
-    fn slow_non_screen_pipeline_does_not_repeat_frame_waits() {
-        let p = Pending::new(Vec::new(), None);
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        let p = Arc::new(p);
-        // First wait on frame 1000 times out and marks `waited_out`.
-        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
-        assert!(p.waited_out.load(Ordering::Relaxed));
-        // Second call on a later frame returns immediately without spending another budget.
-        let started = Instant::now();
-        wait(&p, 1001);
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "repeated wait stalled for {:?}",
-            started.elapsed()
-        );
     }
 }
