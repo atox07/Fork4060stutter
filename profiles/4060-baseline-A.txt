@@ -1,0 +1,12 @@
+# 4060-VI-Lowstutter baseline A (best run so far): RTX 4060 8 GB, i5-13400F, 32 GB RAM, Windows 11,
+# NVIDIA driver 621.40, page file system-managed. Launch: PRELOAD_THEN_PLAY.cmd once, then PLAY_FRAMEGEN.cmd 3
+# (Series S, DLSS Quality, DLSS frame generation 2x). Copy the lines below into victory-settings.txt.
+# Measured: prison 15-17 fps rendered, after the boat 11-14, first gunfight 13.4 (p10 12.7); about 2x shown
+# with frame generation; cutscenes smooth; no crash from the start of the game to the first gunfight.
+# Known: faces sometimes baked wrong (static/black/glossy); movie backgrounds static with SKIP_BINK=1.
+VICTORY_MENU_DLSS=quality
+VICTORY_MENU_RES=1080to1440
+VICTORY_MOUSE_CAPTURE=1
+VICTORY_MOUSE_WARP=1
+VICTORY_SKIP_BINK=1
+VICTORY_FULLSCREEN=1
