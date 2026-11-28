@@ -735,14 +735,26 @@ impl<T> Default for HeapRanges<T> {
     }
 }
 
+type BufferSpan = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+type BufferSpans = crate::host::ByCopy<BufferSpan>;
+
+fn include_span(spans: &mut BufferSpans, (shadow, from, to): &BufferSpan) {
+    let key = std::sync::Arc::as_ptr(shadow) as usize;
+    let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+    span.1 = span.1.min(*from);
+    span.2 = span.2.max(*to);
+}
+
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-    // Size hint from the previous pass to avoid repeated `ByCopy` rehashes.
-    last_spans: usize,
+    // Per-bucket unions survive passes that do not touch the bucket.
+    bucket_spans: [BufferSpans; HEAP_ROUND as usize],
+    valid: [bool; HEAP_ROUND as usize],
+    merged: BufferSpans,
 }
 
 impl Default for BufferSweep {
@@ -751,7 +763,9 @@ impl Default for BufferSweep {
             passes: 0,
             ranges: HeapRanges::default(),
             unwatched: Default::default(),
-            last_spans: 0,
+            bucket_spans: Default::default(),
+            valid: [false; HEAP_ROUND as usize],
+            merged: Default::default(),
         }
     }
 }
@@ -833,6 +847,7 @@ impl<T> HeapRanges<T> {
         }
     }
 
+    #[cfg(test)]
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.parts
             .iter()
@@ -1259,15 +1274,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, bucket_spans, valid, merged } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let mut dirty = [all; HEAP_ROUND as usize];
     let slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        dirty[part as usize] = true;
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
@@ -1338,6 +1355,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
+        dirty[index as usize % HEAP_ROUND as usize] = true;
         ranges.set(index, range);
     }
     if crate::picked::on() {
@@ -1346,19 +1364,37 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+    // With broadly scattered writes, use the original single-pass union.
+    let rebuild_directly = dirty.iter().filter(|&&changed| changed).count() >= dirty.len() / 2;
+    for (i, bucket) in ranges.parts.iter().enumerate() {
+        views += bucket.len() as u32;
+        let cache = &mut bucket_spans[i];
+        if dirty[i] {
+            cache.clear();
+            valid[i] = false;
+        }
+        if rebuild_directly {
+            for (_, range) in bucket {
+                include_span(merged, range);
+            }
+        } else {
+            if !valid[i] {
+                for (_, range) in bucket {
+                    include_span(cache, range);
+                }
+                valid[i] = true;
+            }
+            for range in cache.values() {
+                include_span(merged, range);
+            }
+        }
     }
-    let copy_count = spans.len();
-    *last_spans = copy_count;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let copy_count = merged.len();
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let seen = LOGGED.load(Ordering::Relaxed);
+    let log_growth = u64::from(views) > seen + seen / 2;
+    let bytes = if log_growth { merged.values().map(|s| s.2 - s.1).sum::<u64>() } else { 0 };
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1375,13 +1411,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (shadow, from, to) in spans.into_values() {
+        for (_, (shadow, from, to)) in merged.drain() {
             let clamped = to.min(from + shadow.left(from));
             found.push((shadow, from, clamped));
         }
     } else {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (shadow, from, to) in spans.into_values() {
+        for (_, (shadow, from, to)) in merged.drain() {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1405,10 +1441,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
     }
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
-    // The first pass and every growth of the set by half.
-    let seen = LOGGED.load(Ordering::Relaxed);
-    if u64::from(views) > seen + seen / 2 {
+    if log_growth {
         LOGGED.store(u64::from(views), Ordering::Relaxed);
         tracing::info!(
             slots = slots.len(),
