@@ -116,11 +116,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Complete byte intervals refreshed under the write watch, including
+    /// partial pages shared by several views. Locked inside `copied`'s lock.
+    ranged: Mutex<RefreshedRanges>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1774,26 +1772,71 @@ mod relay_tests {
     }
 }
 
+struct SnapshotPool {
+    /// Largest allocations first, preserving insertion order for equal sizes.
+    buffers: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SnapshotPool {
+    fn take(&mut self, bytes: usize, largest_fit: usize) -> Option<Vec<u8>> {
+        let end = self.buffers.partition_point(|v| v.capacity() >= bytes);
+        let capacity = self.buffers.get(end.checked_sub(1)?)?.capacity();
+        if capacity > largest_fit {
+            return None;
+        }
+        let first = self.buffers[..end].partition_point(|v| v.capacity() > capacity);
+        let buffer = self.buffers.remove(first);
+        self.bytes -= capacity;
+        Some(buffer)
+    }
+
+    fn put(&mut self, buffer: Vec<u8>, max_count: usize, max_bytes: usize) -> Vec<Vec<u8>> {
+        let capacity = buffer.capacity();
+        let index = self.buffers.partition_point(|v| v.capacity() >= capacity);
+        self.buffers.insert(index, buffer);
+        self.bytes += capacity;
+
+        let mut kept = self.buffers.len();
+        while kept > max_count || kept > 1 && self.bytes > max_bytes {
+            kept -= 1;
+            self.bytes -= self.buffers[kept].capacity();
+        }
+        self.buffers.split_off(kept)
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool { buffers: Vec::new(), bytes: 0 });
+
+#[cfg(test)]
+#[test]
+fn snapshot_pool_keeps_largest_allocations_and_takes_best_fit() {
+    let mut pool = SnapshotPool { buffers: Vec::new(), bytes: 0 };
+    for size in [8, 24, 16, 32] {
+        drop(pool.put(Vec::with_capacity(size), 3, 56));
+    }
+    assert_eq!(pool.bytes, 56);
+    assert!(pool.take(16, 23).is_none());
+    assert_eq!(pool.take(16, 32).map(|v| v.capacity()), Some(24));
+    assert_eq!(pool.bytes, 32);
+
+    drop(pool.put(Vec::with_capacity(64), 3, 56));
+    assert_eq!(pool.bytes, 64);
+    assert_eq!(pool.buffers.len(), 1);
+    drop(pool.put(Vec::with_capacity(8), 0, 56));
+    assert!(pool.buffers.is_empty());
+    assert_eq!(pool.bytes, 0);
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let found = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(n, most);
+    let mut v = found.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1817,20 +1860,9 @@ fn snapshots_kept() -> usize {
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
+    let most = snapshots_kept();
+    // Give memory back to the kernel without holding the pool lock.
+    let gone = POOL.lock().unwrap_or_else(|e| e.into_inner()).put(v, most, KEPT);
     drop(gone);
 }
 
@@ -3519,7 +3551,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.buffers.len() as u64, pool.bytes as u64)
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3536,6 +3568,57 @@ pub(crate) fn memory() -> [u64; 6] {
 unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
+
+/// Keep the largest interval and eight recent intervals. A hit supplies only
+/// the previous watch epoch; newer writes still go through the usual refresh.
+#[derive(Default)]
+struct RefreshedRanges {
+    largest: (usize, usize, u64),
+    recent: [(usize, usize, u64); 8],
+    next: usize,
+}
+
+impl RefreshedRanges {
+    fn epoch(&self, from: usize, to: usize) -> u64 {
+        std::iter::once(&self.largest)
+            .chain(&self.recent)
+            .filter(|&&(a, b, _)| a <= from && to <= b)
+            .map(|&(_, _, epoch)| epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn record(&mut self, from: usize, to: usize, epoch: u64) {
+        let range = (from, to, epoch);
+        if to - from >= self.largest.1 - self.largest.0 {
+            self.largest = range;
+        }
+        if let Some(existing) = self.recent.iter_mut().find(|r| r.0 == from && r.1 == to) {
+            existing.2 = epoch;
+        } else {
+            self.recent[self.next] = range;
+            self.next = (self.next + 1) % self.recent.len();
+        }
+    }
+}
+
+#[test]
+fn alternating_partial_views_retain_their_own_epochs() {
+    let mut ranges = RefreshedRanges::default();
+    ranges.record(0, 256, 1);
+    ranges.record(512, 544, 2);
+    ranges.record(576, 608, 3);
+    assert_eq!(ranges.epoch(516, 532), 2);
+    assert_eq!(ranges.epoch(530, 590), 0);
+    ranges.record(512, 544, 4);
+    assert_eq!(ranges.epoch(516, 532), 4);
+    assert_eq!(ranges.epoch(576, 608), 3);
+    for i in 0..9 {
+        ranges.record(640 + i * 8, 648 + i * 8, 5 + i as u64);
+    }
+    assert_eq!(ranges.epoch(516, 532), 0);
+    assert_eq!(ranges.epoch(20, 80), 1);
+}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
@@ -4492,7 +4575,7 @@ impl Shadow {
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged.epoch(from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4641,10 +4724,7 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            ranged.record(from, to, now);
         }
         bytes
     }

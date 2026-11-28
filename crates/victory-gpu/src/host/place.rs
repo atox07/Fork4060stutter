@@ -79,7 +79,19 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+        if !free {
+            if let Some(to) = self.from {
+                // The destination in title memory is deferred. Read straight
+                // into the list's upload memory using the same sparse-copy
+                // path as a fill, so unmapped source pages still read as zero.
+                #[cfg(feature = "diagnostics")]
+                if crate::copystat::mode() == 2 {
+                    // SAFETY: the list owns this upload range.
+                    unsafe { (to as *mut u8).write_bytes(0, self.len) };
+                    return None;
+                }
+                copy_mapped(to as *mut u8, self.src as *const u8, self.len, false);
+            }
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -88,9 +100,6 @@ impl Placed {
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
-        }
-        if !free {
-            return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);

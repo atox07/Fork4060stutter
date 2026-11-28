@@ -49,6 +49,7 @@ jobs:
             'target/release/victory.exe'
             'Play-VIctory.cmd'
             'Play-VIctory-4GB.cmd'
+            'Play-Hydra-Native.cmd'
           ) -Destination $package
           $d3d12 = Join-Path $package 'D3D12'
           & ./scripts/get-agility-sdk.ps1 -To $d3d12
